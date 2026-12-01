@@ -3358,3 +3358,68 @@ model company_change_history {
   @@index([order_id], map: "idx_cch_order")
   @@index([request_id], map: "idx_cch_request")
 }
+model prod_shifts {
+  id                   Int                    @id @default(autoincrement())
+  shift_code           String                 @unique(map: "uq_prod_shifts_code") @db.VarChar(10)
+  shift_name           String                 @db.VarChar(60)
+  start_time           DateTime               @db.Time(0)
+  end_time             DateTime               @db.Time(0)
+  break_start          DateTime?              @db.Time(0)
+  break_end            DateTime?              @db.Time(0)
+  is_active            Boolean                @default(true)
+  created_at           DateTime?              @default(now()) @db.Timestamp(0)
+  updated_at           DateTime?              @default(now()) @db.Timestamp(0)
+  prod_shift_operators prod_shift_operators[]
+}
+
+model prod_shift_operators {
+  id             Int         @id @default(autoincrement())
+  shift_id       Int
+  workstation_id Int
+  user_id        Int?
+  created_at     DateTime?   @default(now()) @db.Timestamp(0)
+  prod_shifts    prod_shifts @relation(fields: [shift_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_prod_shift_operators_shift")
+
+  @@unique([shift_id, workstation_id], map: "uq_prod_shift_operator")
+  @@index([workstation_id], map: "idx_prod_shift_operators_ws")
+}
+
+model prod_schedule_jobs {
+  id              Int       @id @default(autoincrement())
+  work_order_id   Int?
+  item_code       String    @db.VarChar(120)
+  part_name       String?   @db.VarChar(255)
+  operation_name  String    @db.VarChar(100)
+  execution_type  String    @default("IN_HOUSE") @db.VarChar(20)
+  workstation_id  Int?
+  operator_id     Int?
+  vendor_name     String?   @db.VarChar(255)
+  qty             Decimal   @default(1.000) @db.Decimal(12, 3)
+  setup_min       Decimal   @default(0.00) @db.Decimal(10, 2)
+  cycle_min       Decimal   @default(0.00) @db.Decimal(10, 2)
+  actual_min      Decimal?  @db.Decimal(10, 2)
+  status          String    @default("PENDING") @db.VarChar(20)
+  sort_no         Int       @default(0)
+  outsource_stage Int       @default(0) @db.TinyInt
+  due_date        DateTime? @db.Date
+  created_by      Int?
+  created_at      DateTime? @default(now()) @db.Timestamp(0)
+  updated_at      DateTime? @default(now()) @db.Timestamp(0)
+
+  @@index([work_order_id], map: "idx_prod_schedule_jobs_wo")
+  @@index([workstation_id, sort_no], map: "idx_prod_schedule_jobs_ws")
+  @@index([status], map: "idx_prod_schedule_jobs_status")
+}
+
+model prod_machine_downtime {
+  id             Int       @id @default(autoincrement())
+  workstation_id Int
+  start_at       DateTime  @db.DateTime(0)
+  end_at         DateTime  @db.DateTime(0)
+  reason         String?   @db.VarChar(150)
+  is_planned     Boolean   @default(false)
+  created_by     Int?
+  created_at     DateTime? @default(now()) @db.Timestamp(0)
+
+  @@index([workstation_id, start_at], map: "idx_prod_machine_downtime_ws")
+}

@@ -1,0 +1,480 @@
+const pool = require('../config/db');
+
+const JOB_STATUSES = ['PENDING', 'RUNNING', 'DONE'];
+const TIME_RE = /^\d{2}:\d{2}$/;
+const DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+
+const fail = (message, status = 400) => {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+};
+
+const hm = (value) => (value ? String(value).slice(0, 5) : '');
+const num = (value) => (value === null || value === undefined ? null : Number(value));
+
+const normalizeTime = (value, label, required = true) => {
+  if (value === null || value === undefined || value === '') {
+    if (required) throw fail(`${label} is required`);
+    return null;
+  }
+  if (!TIME_RE.test(String(value))) throw fail(`${label} must be HH:MM`);
+  return `${value}:00`;
+};
+
+/* ------------------------------------------------------------------ */
+/* Board: everything the page needs in one call                        */
+/* ------------------------------------------------------------------ */
+const getBoard = async () => {
+  const [machines] = await pool.query(
+    `SELECT id, workstation_code, workstation_name, COALESCE(NULLIF(workstation_type, ''), 'Other') AS workstation_type
+     FROM workstations
+     WHERE status IS NULL OR status = 'Active'
+     ORDER BY workstation_name ASC`
+  );
+
+  const [operators] = await pool.query(
+    `SELECT u.id,
+            COALESCE(NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''), u.username) AS name
+     FROM users u
+     WHERE u.status = 'ACTIVE'
+     ORDER BY name ASC`
+  );
+
+  const [shiftRows] = await pool.query(
+    `SELECT id, shift_code, shift_name, start_time, end_time, break_start, break_end
+     FROM prod_shifts WHERE is_active = 1 ORDER BY start_time ASC, id ASC`
+  );
+  const [shiftOperatorRows] = await pool.query('SELECT shift_id, workstation_id, user_id FROM prod_shift_operators');
+  const shifts = shiftRows.map((s) => {
+    const assigned = {};
+    shiftOperatorRows
+      .filter((r) => r.shift_id === s.id && r.user_id)
+      .forEach((r) => {
+        assigned[r.workstation_id] = r.user_id;
+      });
+    return {
+      id: s.id,
+      code: s.shift_code,
+      name: s.shift_name,
+      start: hm(s.start_time),
+      end: hm(s.end_time),
+      breakStart: hm(s.break_start),
+      breakEnd: hm(s.break_end),
+      operators: assigned
+    };
+  });
+
+  const [jobRows] = await pool.query(
+    `SELECT j.id, j.work_order_id, w.wo_number, j.item_code, j.part_name, j.operation_name, j.execution_type,
+            j.workstation_id, j.operator_id, j.vendor_name,
+            j.qty, j.setup_min, j.cycle_min, j.actual_min, j.status, j.sort_no, j.outsource_stage,
+            DATE_FORMAT(j.due_date, '%Y-%m-%d') AS due_date
+     FROM prod_schedule_jobs j
+     LEFT JOIN work_orders w ON w.id = j.work_order_id
+     WHERE j.status <> 'DONE' OR j.updated_at >= DATE_SUB(NOW(), INTERVAL 2 DAY)
+     ORDER BY j.workstation_id ASC, j.sort_no ASC, j.id ASC`
+  );
+  const jobs = jobRows.map((j) => ({
+    id: j.id,
+    workOrderId: j.work_order_id,
+    woNumber: j.wo_number || '',
+    part: j.item_code,
+    partName: j.part_name || '',
+    operation: j.operation_name,
+    executionType: j.execution_type,
+    machineId: j.workstation_id,
+    operatorId: j.operator_id,
+    vendor: j.vendor_name || '',
+    qty: num(j.qty),
+    setupMin: num(j.setup_min),
+    cycleMin: num(j.cycle_min),
+    actualMin: num(j.actual_min),
+    status: j.status,
+    stage: j.outsource_stage,
+    dueDate: j.due_date
+  }));
+
+  const [downtimeRows] = await pool.query(
+    `SELECT id, workstation_id, is_planned, reason,
+            DATE_FORMAT(start_at, '%Y-%m-%d %H:%i') AS start_at,
+            DATE_FORMAT(end_at, '%Y-%m-%d %H:%i') AS end_at
+     FROM prod_machine_downtime
+     WHERE end_at >= DATE_SUB(NOW(), INTERVAL 1 DAY)
+     ORDER BY start_at ASC`
+  );
+  const downtimes = downtimeRows.map((d) => ({
+    id: d.id,
+    machineId: d.workstation_id,
+    planned: !!d.is_planned,
+    reason: d.reason || '',
+    startAt: d.start_at,
+    endAt: d.end_at
+  }));
+
+  return {
+    machines: machines.map((m) => ({ id: m.id, code: m.workstation_code, name: m.workstation_name, type: m.workstation_type })),
+    operators,
+    shifts,
+    jobs,
+    downtimes
+  };
+};
+
+/* ------------------------------------------------------------------ */
+/* Work orders -> parts and their operations                           */
+/* ------------------------------------------------------------------ */
+const listWorkOrders = async (search = '') => {
+  const like = `%${String(search).trim()}%`;
+  const [rows] = await pool.query(
+    `SELECT id, wo_number, item_code, item_name, quantity, status
+     FROM work_orders
+     WHERE status NOT IN ('COMPLETED', 'CANCELLED')
+       AND item_code IS NOT NULL AND item_code <> ''
+       AND (wo_number LIKE ? OR item_code LIKE ? OR item_name LIKE ?)
+     ORDER BY id DESC
+     LIMIT 200`,
+    [like, like, like]
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    woNumber: r.wo_number,
+    part: r.item_code,
+    name: r.item_name || '',
+    qty: Number(r.quantity),
+    status: r.status
+  }));
+};
+
+const normCode = (v) => String(v || '').toUpperCase().trim();
+
+const getWorkOrderSetups = async (workOrderId) => {
+  const [wos] = await pool.query('SELECT id, plan_id, item_code, source_fg FROM work_orders WHERE id = ?', [workOrderId]);
+  if (!wos.length) throw fail('Work order not found', 404);
+  const wo = wos[0];
+
+  const [machines] = await pool.query(
+    `SELECT id, workstation_name, COALESCE(NULLIF(workstation_type, ''), 'Other') AS workstation_type FROM workstations`
+  );
+
+  // Operations of the plan (for setup / cycle times), matched by operation name
+  let planOps = [];
+  if (wo.plan_id) {
+    const [rows] = await pool.query(
+      `SELECT operation_name, process_type, workstation, cycle_time_min, setup_time_min, source_item
+       FROM production_plan_operations
+       WHERE plan_id = ?
+       ORDER BY CAST(step_no AS UNSIGNED) ASC, id ASC`,
+      [wo.plan_id]
+    );
+    const codes = [normCode(wo.item_code), normCode(wo.source_fg)].filter(Boolean);
+    const specific = rows.filter((o) => codes.includes(normCode(o.source_item)));
+    const generic = rows.filter((o) => !normCode(o.source_item) || normCode(o.source_item) === 'MAIN ITEM');
+    planOps = specific.length
+      ? [...specific, ...generic.filter((g) => !specific.some((s) => s.operation_name === g.operation_name))]
+      : rows;
+  }
+  const planByName = (name) => planOps.find((o) => String(o.operation_name).trim().toLowerCase() === String(name).trim().toLowerCase());
+
+  // 1. The operations really configured on the work order (its job cards) - includes operations added later
+  const [cards] = await pool.query(
+    `SELECT jc.operation_name, jc.std_time, jc.time_uom, jc.workstation_id, jc.execution_type, jc.execution_mode,
+            op.workstation_id AS op_workstation_id
+     FROM job_cards jc
+     LEFT JOIN operations op ON op.id = jc.operation_id
+     WHERE jc.work_order_id = ?
+     ORDER BY jc.id ASC`,
+    [workOrderId]
+  );
+
+  let raw = cards.map((jc) => {
+    const plan = planByName(jc.operation_name);
+    const stdMin = Number(jc.std_time || 0) * (String(jc.time_uom || '').toLowerCase().startsWith('h') ? 60 : 1);
+    const planCycle = plan ? Number(plan.cycle_time_min || 0) : 0;
+    return {
+      name: jc.operation_name,
+      processType: jc.execution_type || jc.execution_mode || (plan && plan.process_type) || '',
+      workstationId: jc.workstation_id || jc.op_workstation_id || null,
+      workstationText: plan ? plan.workstation : '',
+      cycleMin: planCycle > 0 ? planCycle : stdMin,
+      setupMin: plan ? Number(plan.setup_time_min || 0) : 0
+    };
+  });
+
+  // 2. No job cards yet: use the plan operations, then the item's saved routing
+  if (!raw.length) {
+    let source = planOps;
+    if (!source.length) {
+      const [itemOps] = await pool.query(
+        `SELECT o.operation_name, o.operation_type AS process_type, o.workstation, o.cycle_time_min, o.setup_time_min
+         FROM order_item_operations o
+         JOIN (
+           SELECT operation_name, MAX(id) AS max_id
+           FROM order_item_operations
+           WHERE item_code = ?
+           GROUP BY operation_name
+         ) latest ON latest.max_id = o.id
+         ORDER BY o.id ASC`,
+        [wo.item_code]
+      );
+      source = itemOps;
+    }
+    raw = source.map((o) => ({
+      name: o.operation_name,
+      processType: o.process_type || '',
+      workstationId: null,
+      workstationText: o.workstation || '',
+      cycleMin: Number(o.cycle_time_min || 0),
+      setupMin: Number(o.setup_time_min || 0)
+    }));
+  }
+
+  // Quantity already scheduled per operation of this work order.
+  // Setups of one operation process the same pieces, so only the plain job or "Setup 1" is counted.
+  const [scheduled] = await pool.query(
+    // jobs saved before the work-order link existed have no work_order_id: match those by part code
+    `SELECT operation_name, SUM(qty) AS qty FROM prod_schedule_jobs
+     WHERE work_order_id = ? OR (work_order_id IS NULL AND item_code = ?)
+     GROUP BY operation_name`,
+    [workOrderId, wo.item_code]
+  );
+  const plannedQtyFor = (name) =>
+    scheduled
+      .filter((s) => {
+        const op = String(s.operation_name).trim().toLowerCase();
+        const n = String(name).trim().toLowerCase();
+        return op === n || op === `${n} · setup 1`;
+      })
+      .reduce((sum, s) => sum + Number(s.qty || 0), 0);
+
+  const seen = new Set();
+  return raw
+    .filter((o) => {
+      const name = String(o.name || '').trim();
+      if (!name || /^(shipment|dispatch)$/i.test(name) || seen.has(name.toLowerCase())) return false;
+      seen.add(name.toLowerCase());
+      return true;
+    })
+    .map((o) => {
+      const named =
+        machines.find((m) => m.id === o.workstationId) ||
+        machines.find((m) => String(m.workstation_name).toLowerCase() === String(o.workstationText || '').toLowerCase());
+      const outsource = /out|sub|vendor|job/i.test(String(o.processType || ''));
+      return {
+        name: String(o.name).trim(),
+        workstationId: named ? named.id : null,
+        workstationName: named ? named.workstation_name : o.workstationText || '',
+        type: outsource ? 'OUTSOURCE' : named ? named.workstation_type : 'Other',
+        setupMin: o.setupMin,
+        cycleMin: o.cycleMin,
+        outsource,
+        plannedQty: plannedQtyFor(o.name)
+      };
+    });
+};
+/* ------------------------------------------------------------------ */
+/* Jobs                                                                */
+/* ------------------------------------------------------------------ */
+const nextSortNo = async (workstationId) => {
+  const [rows] = await pool.query('SELECT COALESCE(MAX(sort_no), 0) + 1 AS next FROM prod_schedule_jobs WHERE workstation_id <=> ?', [
+    workstationId || null
+  ]);
+  return rows[0].next;
+};
+
+const createJob = async (data, userId) => {
+  const itemCode = String(data.part || '').trim();
+  const operation = String(data.operation || '').trim();
+  const qty = Number(data.qty);
+  if (!itemCode || !operation) throw fail('Part and operation are required');
+  if (!(qty > 0)) throw fail('Quantity must be greater than zero');
+
+  const outsource = data.executionType === 'OUTSOURCE';
+  if (!outsource && !data.machineId) throw fail('Select a machine');
+
+  const sortNo = await nextSortNo(outsource ? null : data.machineId);
+  const [result] = await pool.query(
+    `INSERT INTO prod_schedule_jobs
+       (work_order_id, item_code, part_name, operation_name, execution_type, workstation_id, operator_id, vendor_name,
+        qty, setup_min, cycle_min, status, sort_no, due_date, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
+    [
+      data.workOrderId || null,
+      itemCode,
+      data.partName || null,
+      operation,
+      outsource ? 'OUTSOURCE' : 'IN_HOUSE',
+      outsource ? null : data.machineId,
+      outsource ? null : data.operatorId || null,
+      outsource ? data.vendor || null : null,
+      qty,
+      outsource ? 0 : Number(data.setupMin || 0),
+      outsource ? 0 : Number(data.cycleMin || 0),
+      sortNo,
+      outsource ? data.dueDate || null : null,
+      userId || null
+    ]
+  );
+  return { id: result.insertId };
+};
+
+const updateJob = async (id, data) => {
+  const [rows] = await pool.query('SELECT id, workstation_id FROM prod_schedule_jobs WHERE id = ?', [id]);
+  if (!rows.length) throw fail('Job not found', 404);
+
+  const sets = [];
+  const params = [];
+
+  if ('operatorId' in data) {
+    sets.push('operator_id = ?');
+    params.push(data.operatorId || null);
+  }
+  if ('machineId' in data && data.machineId && Number(data.machineId) !== rows[0].workstation_id) {
+    sets.push('workstation_id = ?', 'sort_no = ?');
+    params.push(data.machineId, await nextSortNo(data.machineId));
+  }
+  if ('qty' in data) {
+    if (!(Number(data.qty) > 0)) throw fail('Quantity must be greater than zero');
+    sets.push('qty = ?');
+    params.push(Number(data.qty));
+  }
+  if ('actualMin' in data) {
+    if (data.actualMin !== null && !(Number(data.actualMin) >= 0)) throw fail('Actual minutes must be zero or more');
+    sets.push('actual_min = ?');
+    params.push(data.actualMin === null ? null : Number(data.actualMin));
+  }
+  if ('status' in data) {
+    if (!JOB_STATUSES.includes(data.status)) throw fail('Invalid status');
+    sets.push('status = ?');
+    params.push(data.status);
+  }
+  if ('stage' in data) {
+    const stage = Number(data.stage);
+    if (!Number.isInteger(stage) || stage < 0 || stage > 10) throw fail('Invalid stage');
+    sets.push('outsource_stage = ?');
+    params.push(stage);
+  }
+  if ('dueDate' in data) {
+    sets.push('due_date = ?');
+    params.push(data.dueDate || null);
+  }
+
+  if (!sets.length) return { id };
+  await pool.query(`UPDATE prod_schedule_jobs SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+  return { id };
+};
+
+const moveJob = async (id, direction) => {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [jobs] = await connection.query('SELECT id, workstation_id FROM prod_schedule_jobs WHERE id = ? FOR UPDATE', [id]);
+    if (!jobs.length) throw fail('Job not found', 404);
+    const [siblings] = await connection.query(
+      'SELECT id FROM prod_schedule_jobs WHERE workstation_id <=> ? ORDER BY sort_no ASC, id ASC',
+      [jobs[0].workstation_id]
+    );
+    const ids = siblings.map((s) => s.id);
+    const from = ids.indexOf(Number(id));
+    const to = from + (direction === 'up' ? -1 : 1);
+    if (from >= 0 && to >= 0 && to < ids.length) {
+      [ids[from], ids[to]] = [ids[to], ids[from]];
+    }
+    for (let i = 0; i < ids.length; i += 1) {
+      await connection.query('UPDATE prod_schedule_jobs SET sort_no = ? WHERE id = ?', [i + 1, ids[i]]);
+    }
+    await connection.commit();
+    return { id };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
+
+const deleteJob = async (id) => {
+  await pool.query('DELETE FROM prod_schedule_jobs WHERE id = ?', [id]);
+  return { success: true };
+};
+
+// Clears the machine queue: removes in-house jobs that are not finished yet (completed jobs are kept as history)
+const resetQueue = async (machineId) => {
+  const params = [];
+  let where = "execution_type = 'IN_HOUSE' AND status <> 'DONE'";
+  if (machineId) {
+    where += ' AND workstation_id = ?';
+    params.push(machineId);
+  }
+  const [result] = await pool.query(`DELETE FROM prod_schedule_jobs WHERE ${where}`, params);
+  return { deleted: result.affectedRows };
+};
+/* ------------------------------------------------------------------ */
+/* Downtime                                                            */
+/* ------------------------------------------------------------------ */
+const createDowntime = async (data, userId) => {
+  if (!data.machineId) throw fail('Select a machine');
+  if (!DATETIME_RE.test(String(data.startAt || '')) || !DATETIME_RE.test(String(data.endAt || ''))) {
+    throw fail('Start and end must be YYYY-MM-DD HH:MM');
+  }
+  if (data.endAt <= data.startAt) throw fail('End must be after start');
+  const [result] = await pool.query(
+    `INSERT INTO prod_machine_downtime (workstation_id, start_at, end_at, reason, is_planned, created_by)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [data.machineId, data.startAt, data.endAt, data.reason || null, data.planned ? 1 : 0, userId || null]
+  );
+  return { id: result.insertId };
+};
+
+const deleteDowntime = async (id) => {
+  await pool.query('DELETE FROM prod_machine_downtime WHERE id = ?', [id]);
+  return { success: true };
+};
+
+/* ------------------------------------------------------------------ */
+/* Shifts                                                              */
+/* ------------------------------------------------------------------ */
+const updateShift = async (id, data) => {
+  const [rows] = await pool.query('SELECT id FROM prod_shifts WHERE id = ?', [id]);
+  if (!rows.length) throw fail('Shift not found', 404);
+  const start = normalizeTime(data.start, 'Start time');
+  const end = normalizeTime(data.end, 'End time');
+  const breakStart = normalizeTime(data.breakStart, 'Break start', false);
+  const breakEnd = normalizeTime(data.breakEnd, 'Break end', false);
+  if ((breakStart && !breakEnd) || (!breakStart && breakEnd)) throw fail('Give both break start and break end, or neither');
+  await pool.query('UPDATE prod_shifts SET start_time = ?, end_time = ?, break_start = ?, break_end = ? WHERE id = ?', [
+    start,
+    end,
+    breakStart,
+    breakEnd,
+    id
+  ]);
+  return { id };
+};
+
+const setShiftOperator = async (shiftId, data) => {
+  if (!data.machineId) throw fail('Select a machine');
+  const [rows] = await pool.query('SELECT id FROM prod_shifts WHERE id = ?', [shiftId]);
+  if (!rows.length) throw fail('Shift not found', 404);
+  await pool.query(
+    `INSERT INTO prod_shift_operators (shift_id, workstation_id, user_id) VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE user_id = VALUES(user_id)`,
+    [shiftId, data.machineId, data.userId || null]
+  );
+  return { success: true };
+};
+
+module.exports = {
+  getBoard,
+  listWorkOrders,
+  getWorkOrderSetups,
+  createJob,
+  updateJob,
+  moveJob,
+  deleteJob,
+  resetQueue,
+  createDowntime,
+  deleteDowntime,
+  updateShift,
+  setShiftOperator
+};

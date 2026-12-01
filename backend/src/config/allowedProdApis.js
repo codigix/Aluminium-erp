@@ -23,6 +23,7 @@ module.exports = [
   "/workstations",
   "/operations",
   "/production-plans",
+  "/production-scheduling",
   "/material-requirements",
   "/work-orders",
   "/job-cards",
