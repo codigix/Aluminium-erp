@@ -257,8 +257,14 @@ const getQuotations = async (filters = {}) => {
   let query = `
     SELECT q.*, v.vendor_name, so.so_number,
            (SELECT u_appr.username FROM users u_appr WHERE u_appr.id = q.approved_by) AS approved_by_name,
-           (SELECT po_l.po_number FROM purchase_orders po_l WHERE po_l.quotation_id = q.id ORDER BY po_l.id DESC LIMIT 1) AS linked_po_number,
-           (SELECT po_l.id FROM purchase_orders po_l WHERE po_l.quotation_id = q.id ORDER BY po_l.id DESC LIMIT 1) AS linked_po_id,
+           COALESCE(
+             (SELECT po_l.po_number FROM purchase_orders po_l WHERE po_l.quotation_id = q.id ORDER BY po_l.id DESC LIMIT 1),
+             NULLIF(mr.linked_po_number, '')
+           ) AS linked_po_number,
+           COALESCE(
+             (SELECT po_l.id FROM purchase_orders po_l WHERE po_l.quotation_id = q.id ORDER BY po_l.id DESC LIMIT 1),
+             mr.linked_po_id
+           ) AS linked_po_id,
            COALESCE(
              (
                SELECT COALESCE(soi.drawing_no, oi.drawing_no, ppi_dr.item_code)
@@ -326,7 +332,7 @@ const getQuotations = async (filters = {}) => {
               c.company_name,
               'Internal'
             ) as client_name,
-           mr.mr_number, r.rfq_number
+           mr.mr_number, mr.plan_id AS mr_plan_id, r.rfq_number
     FROM quotations q
     LEFT JOIN vendors v ON v.id = q.vendor_id
     LEFT JOIN sales_orders so ON so.id = q.sales_order_id
@@ -433,6 +439,19 @@ const getQuotations = async (filters = {}) => {
     [quotationIds]
   );
 
+  // Sales Order no. (e.g. ORD01-12-2026-003) as shown on the Material Request: MR -> production plan -> order
+  const { resolvePlanOrder } = require('./companyChangeService');
+  const orderNoByPlan = new Map();
+  // Resolved in parallel (one lookup per distinct plan) so the list does not load plan-by-plan
+  await Promise.all([...new Set(quotations.map(q => q.mr_plan_id).filter(Boolean))].map(async (planId) => {
+    try {
+      const link = await resolvePlanOrder(planId);
+      orderNoByPlan.set(planId, link ? { order_no: link.order_no || null, customer_po_number: link.customer_po_number || null } : null);
+    } catch (e) {
+      orderNoByPlan.set(planId, null);
+    }
+  }));
+
   return quotations.map(q => {
     const parentDrawingNo = q.drawing_no;
     const isParentDwgPattern = parentDrawingNo ? /^(RM-|OTH-|SFG-|FG-|GEN-|CAT-)/i.test(parentDrawingNo) : false;
@@ -444,8 +463,11 @@ const getQuotations = async (filters = {}) => {
       return item;
     });
 
+    const orderLink = q.mr_plan_id ? orderNoByPlan.get(q.mr_plan_id) : null;
     return {
       ...q,
+      sales_order_no: orderLink ? orderLink.order_no : null,
+      customer_po_number: orderLink ? orderLink.customer_po_number : null,
       items: quoteItems
     };
   });
@@ -1595,7 +1617,7 @@ const generateQuotationPDF = async (quotationId) => {
       <div class="page-wrap{{#isLastPage}} last-page{{/isLastPage}}">
         <div class="sheet">
           <div class="header-block">
-            <div class="doc-title">{{#isRFQ}}Request For Quotation{{/isRFQ}}{{^isRFQ}}Quotation{{/isRFQ}}</div>
+            <div class="doc-title">Request For Quotation</div>
             <div class="header">
               <div class="logo-container">
                 {{#logoBase64}}

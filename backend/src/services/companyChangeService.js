@@ -422,9 +422,13 @@ const resolvePlanOrder = async (planId) => {
 
   // 2. Current Sales Order module (orders): the order must really contain the plan's drawing / item
   const [[current]] = await pool.query(
-    `SELECT o.id AS order_id, o.order_no, o.host_company_id AS company_id
+    `SELECT o.id AS order_id, o.order_no, o.host_company_id AS company_id,
+            COALESCE(cp_o.po_number, cp_so.po_number) AS customer_po_number
      FROM production_plan_items ppi
      JOIN orders o ON o.id = ppi.sales_order_id
+     LEFT JOIN customer_pos cp_o ON cp_o.id = o.quotation_id AND o.source_type = 'DIRECT'
+     LEFT JOIN sales_orders so_n ON so_n.so_number = o.order_no
+     LEFT JOIN customer_pos cp_so ON cp_so.id = so_n.customer_po_id
      LEFT JOIN sales_order_items soi ON soi.id = ppi.sales_order_item_id
      WHERE ppi.plan_id = ?
        AND EXISTS (

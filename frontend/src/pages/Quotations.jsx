@@ -2828,7 +2828,6 @@ const Quotations = () => {
                 <span className="text-[10px] text-slate-500">
                   By {q.approved_by_name || '—'}{q.approved_at ? ` · ${formatDate(q.approved_at)}` : ''}
                 </span>
-                {q.linked_po_number && <span className="text-[10px] text-indigo-600">PO: {q.linked_po_number}</span>}
               </div>
             )}
             {!q.isRFQOnly && val === 'PENDING_APPROVAL' && (
@@ -3034,6 +3033,9 @@ const Quotations = () => {
               {(q.mr_number || q.sales_order_id) && (
                 <span className="px-1 py-px rounded bg-slate-100 text-slate-500 font-medium">{q.mr_number || `SO-${q.sales_order_id}`}</span>
               )}
+              {q.sales_order_no && (
+                <span className="px-1 py-px rounded bg-white border border-slate-200 text-slate-600 font-medium" title="Sales Order No.">{q.sales_order_no}</span>
+              )}
               {!q.isRFQOnly && q.is_merged === 1 ? (
                 clientCol.render(q.company_name, q)
               ) : (
@@ -3049,6 +3051,20 @@ const Quotations = () => {
       },
       ...baseCols.filter(c => !['company_name', 'project_name', 'quote_number'].includes(c.key))
     ];
+
+    // Dedicated PO Number column (placed just before Status)
+    const poCol = {
+      key: 'customer_po_number',
+      label: 'PO Number',
+      sortable: true,
+      render: (val, q) => q.customer_po_number ? (
+        <span className="text-[11px] text-slate-700 whitespace-nowrap min-w-[130px] inline-block" title="Customer PO">
+          <span className="text-slate-400">Cust PO: </span><span className="font-semibold font-mono">{q.customer_po_number}</span>
+        </span>
+      ) : <span className="text-slate-300">—</span>
+    };
+    const statusIdx = receivedCols.findIndex(c => c.key === 'status');
+    receivedCols.splice(statusIdx >= 0 ? statusIdx : receivedCols.length, 0, poCol);
 
     if (activeTab === 'received') {
       return [
@@ -3325,7 +3341,7 @@ const Quotations = () => {
         rowId="uniqueKey"
         loading={loading}
         pageSize={5}
-        searchPlaceholder="Search quote number, client, project, drawing..."
+        searchPlaceholder="Search quote number, PO number, client, project, drawing..."
         searchPosition="right"
         expandable={true}
         renderExpanded={(row) => {
@@ -3421,7 +3437,9 @@ const Quotations = () => {
             </div>
           );
         }}
-        customFilter={(row, searchLower) => {
+        customFilter={(row, rawSearch) => {
+          // Allow searching exactly as displayed, e.g. "PO: 5200022440" or "Cust PO: 5200022440"
+          const searchLower = String(rawSearch || '').replace(/^\s*(cust(omer)?\s*)?po(\s*[:#]\s*|\s+)/i, '').trim() || rawSearch;
           const matchesQuoteNo = String(row.quote_number || '').toLowerCase().includes(searchLower);
           const matchesVendor = getVendorName(row.vendor_id).toLowerCase().includes(searchLower);
           const matchesProject = String(row.project_name || '').toLowerCase().includes(searchLower);
@@ -3432,7 +3450,10 @@ const Quotations = () => {
           );
           const matchesDrawing = String(row.drawing_no || '').toLowerCase().includes(searchLower) ||
             String(row.finished_good || '').toLowerCase().includes(searchLower);
-          return matchesQuoteNo || matchesVendor || matchesProject || matchesCompany || matchesItems || matchesDrawing;
+          const matchesPO = String(row.linked_po_number || '').toLowerCase().includes(searchLower) ||
+            String(row.sales_order_no || '').toLowerCase().includes(searchLower) ||
+            String(row.customer_po_number || '').toLowerCase().includes(searchLower);
+          return matchesQuoteNo || matchesVendor || matchesProject || matchesCompany || matchesItems || matchesDrawing || matchesPO;
         }}
         toolbarRight={
           <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2 w-full md:w-auto">
