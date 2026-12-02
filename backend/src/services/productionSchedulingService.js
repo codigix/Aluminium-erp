@@ -1,6 +1,6 @@
 const pool = require('../config/db');
 
-const JOB_STATUSES = ['PENDING', 'RUNNING', 'DONE'];
+const JOB_STATUSES = ['PENDING', 'RUNNING', 'HOLD', 'DONE'];
 const TIME_RE = /^\d{2}:\d{2}$/;
 const DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 
@@ -69,7 +69,12 @@ const getBoard = async () => {
     `SELECT j.id, j.work_order_id, w.wo_number, j.item_code, j.part_name, j.operation_name, j.execution_type,
             j.workstation_id, j.operator_id, j.vendor_name,
             j.qty, j.setup_min, j.cycle_min, j.actual_min, j.status, j.sort_no, j.outsource_stage,
-            DATE_FORMAT(j.due_date, '%Y-%m-%d') AS due_date
+            DATE_FORMAT(j.due_date, '%Y-%m-%d') AS due_date,
+            j.is_urgent, j.worked_min,
+            DATE_FORMAT(j.fixed_start, '%Y-%m-%d %H:%i') AS fixed_start,
+            DATE_FORMAT(j.worked_from, '%Y-%m-%d %H:%i') AS worked_from,
+            DATE_FORMAT(j.baseline_start, '%Y-%m-%d %H:%i') AS baseline_start,
+            DATE_FORMAT(j.baseline_end, '%Y-%m-%d %H:%i') AS baseline_end
      FROM prod_schedule_jobs j
      LEFT JOIN work_orders w ON w.id = j.work_order_id
      WHERE j.status <> 'DONE' OR j.updated_at >= DATE_SUB(NOW(), INTERVAL 2 DAY)
@@ -92,7 +97,13 @@ const getBoard = async () => {
     actualMin: num(j.actual_min),
     status: j.status,
     stage: j.outsource_stage,
-    dueDate: j.due_date
+    dueDate: j.due_date,
+    isUrgent: !!j.is_urgent,
+    fixedStart: j.fixed_start,
+    workedMin: num(j.worked_min) || 0,
+    workedFrom: j.worked_from,
+    baselineStart: j.baseline_start,
+    baselineEnd: j.baseline_end
   }));
 
   const [downtimeRows] = await pool.query(
@@ -154,12 +165,28 @@ const getWorkOrderSetups = async (workOrderId) => {
   const wo = wos[0];
 
   const [machines] = await pool.query(
-    `SELECT id, workstation_name, COALESCE(NULLIF(workstation_type, ''), 'Other') AS workstation_type FROM workstations`
+    `SELECT id, workstation_code, workstation_name, COALESCE(NULLIF(workstation_type, ''), 'Other') AS workstation_type FROM workstations`
   );
 
-  // Operations of the plan (for setup / cycle times), matched by operation name
+  // Operations saved on the production plan, used for setup / cycle times and the workstation, matched by name.
+  // Edited operations live in production_plan_op_overrides and take priority over production_plan_operations.
+  const codes = [normCode(wo.item_code), normCode(wo.source_fg)].filter(Boolean);
+  const forThisItem = (rows) => {
+    const specific = rows.filter((o) => codes.includes(normCode(o.source_item)));
+    const generic = rows.filter((o) => !normCode(o.source_item) || normCode(o.source_item) === 'MAIN ITEM');
+    return specific.length
+      ? [...specific, ...generic.filter((g) => !specific.some((s) => s.operation_name === g.operation_name))]
+      : rows;
+  };
   let planOps = [];
   if (wo.plan_id) {
+    const [overrides] = await pool.query(
+      `SELECT operation_name, process_type, workstation, cycle_time_min, setup_time_min, source_item
+       FROM production_plan_op_overrides
+       WHERE plan_id = ?
+       ORDER BY sort_order ASC, id ASC`,
+      [wo.plan_id]
+    );
     const [rows] = await pool.query(
       `SELECT operation_name, process_type, workstation, cycle_time_min, setup_time_min, source_item
        FROM production_plan_operations
@@ -167,12 +194,9 @@ const getWorkOrderSetups = async (workOrderId) => {
        ORDER BY CAST(step_no AS UNSIGNED) ASC, id ASC`,
       [wo.plan_id]
     );
-    const codes = [normCode(wo.item_code), normCode(wo.source_fg)].filter(Boolean);
-    const specific = rows.filter((o) => codes.includes(normCode(o.source_item)));
-    const generic = rows.filter((o) => !normCode(o.source_item) || normCode(o.source_item) === 'MAIN ITEM');
-    planOps = specific.length
-      ? [...specific, ...generic.filter((g) => !specific.some((s) => s.operation_name === g.operation_name))]
-      : rows;
+    const ov = forThisItem(overrides);
+    const base = forThisItem(rows).filter((o) => !ov.some((x) => String(x.operation_name).trim().toLowerCase() === String(o.operation_name).trim().toLowerCase()));
+    planOps = [...ov, ...base];
   }
   const planByName = (name) => planOps.find((o) => String(o.operation_name).trim().toLowerCase() === String(name).trim().toLowerCase());
 
@@ -195,7 +219,7 @@ const getWorkOrderSetups = async (workOrderId) => {
       name: jc.operation_name,
       processType: jc.execution_type || jc.execution_mode || (plan && plan.process_type) || '',
       workstationId: jc.workstation_id || jc.op_workstation_id || null,
-      workstationText: plan ? plan.workstation : '',
+      workstationText: plan ? plan.workstation || '' : '',
       cycleMin: planCycle > 0 ? planCycle : stdMin,
       setupMin: plan ? Number(plan.setup_time_min || 0) : 0
     };
@@ -258,7 +282,8 @@ const getWorkOrderSetups = async (workOrderId) => {
     .map((o) => {
       const named =
         machines.find((m) => m.id === o.workstationId) ||
-        machines.find((m) => String(m.workstation_name).toLowerCase() === String(o.workstationText || '').toLowerCase());
+        machines.find((m) => String(m.workstation_name).toLowerCase() === String(o.workstationText || '').toLowerCase()) ||
+        machines.find((m) => String(m.workstation_code || '').toLowerCase() === String(o.workstationText || '').toLowerCase());
       const outsource = /out|sub|vendor|job/i.test(String(o.processType || ''));
       return {
         name: String(o.name).trim(),
@@ -292,13 +317,31 @@ const createJob = async (data, userId) => {
   const outsource = data.executionType === 'OUTSOURCE';
   if (!outsource && !data.machineId) throw fail('Select a machine');
 
-  const sortNo = await nextSortNo(outsource ? null : data.machineId);
+  // Urgent job: starts at `fixedStart` and goes in front of the job it interrupts (`beforeJobId`)
+  const urgent = !outsource && !!data.isUrgent;
+  if (urgent && !DATETIME_RE.test(String(data.fixedStart || ''))) throw fail('Urgent job: start must be YYYY-MM-DD HH:MM');
+  const baselineStart = DATETIME_RE.test(String(data.baselineStart || '')) ? data.baselineStart : null;
+  const baselineEnd = DATETIME_RE.test(String(data.baselineEnd || '')) ? data.baselineEnd : null;
+
+  let sortNo = await nextSortNo(outsource ? null : data.machineId);
+  if (urgent && data.beforeJobId) {
+    const [before] = await pool.query('SELECT sort_no FROM prod_schedule_jobs WHERE id = ? AND workstation_id = ?', [data.beforeJobId, data.machineId]);
+    if (before.length) {
+      sortNo = before[0].sort_no;
+      await pool.query('UPDATE prod_schedule_jobs SET sort_no = sort_no + 1 WHERE workstation_id = ? AND sort_no >= ?', [data.machineId, sortNo]);
+    }
+  }
   const [result] = await pool.query(
     `INSERT INTO prod_schedule_jobs
-       (work_order_id, item_code, part_name, operation_name, execution_type, workstation_id, operator_id, vendor_name,
+       (is_urgent, fixed_start, baseline_start, baseline_end,
+        work_order_id, item_code, part_name, operation_name, execution_type, workstation_id, operator_id, vendor_name,
         qty, setup_min, cycle_min, status, sort_no, due_date, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
     [
+      urgent ? 1 : 0,
+      urgent ? data.fixedStart : null,
+      outsource ? null : baselineStart,
+      outsource ? null : baselineEnd,
       data.workOrderId || null,
       itemCode,
       data.partName || null,
@@ -347,6 +390,25 @@ const updateJob = async (id, data) => {
     if (!JOB_STATUSES.includes(data.status)) throw fail('Invalid status');
     sets.push('status = ?');
     params.push(data.status);
+  }
+  // Original plan time (saved once, never moves afterwards)
+  if ('baselineStart' in data || 'baselineEnd' in data) {
+    const bs = data.baselineStart || null;
+    const be = data.baselineEnd || null;
+    if ((bs && !DATETIME_RE.test(String(bs))) || (be && !DATETIME_RE.test(String(be)))) throw fail('Baseline must be YYYY-MM-DD HH:MM');
+    sets.push('baseline_start = ?', 'baseline_end = ?');
+    params.push(bs, be);
+  }
+  // Hold: how long the job already ran, and when that first part started
+  if ('workedMin' in data) {
+    if (!(Number(data.workedMin) >= 0)) throw fail('Worked minutes must be zero or more');
+    sets.push('worked_min = ?');
+    params.push(Number(data.workedMin));
+  }
+  if ('workedFrom' in data) {
+    if (data.workedFrom && !DATETIME_RE.test(String(data.workedFrom))) throw fail('Worked-from must be YYYY-MM-DD HH:MM');
+    sets.push('worked_from = ?');
+    params.push(data.workedFrom || null);
   }
   if ('stage' in data) {
     const stage = Number(data.stage);

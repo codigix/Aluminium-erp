@@ -3643,6 +3643,21 @@ const ensureProductionSchedulingTables = async () => {
     if (!jobCols.some((c) => c.Field === 'work_order_id')) {
       await connection.query('ALTER TABLE prod_schedule_jobs ADD COLUMN work_order_id INT NULL AFTER id, ADD KEY idx_prod_schedule_jobs_wo (work_order_id)');
     }
+    // Mirrors prisma/migrations/20261201150000_production_scheduling_urgent and 20261202100000_production_scheduling_hold
+    const extraJobCols = [
+      ['is_urgent', 'TINYINT(1) NOT NULL DEFAULT 0'],
+      ['fixed_start', 'DATETIME NULL'],
+      ['interrupt_mode', 'VARCHAR(10) NULL'],
+      ['baseline_start', 'DATETIME NULL'],
+      ['baseline_end', 'DATETIME NULL'],
+      ['worked_min', 'DECIMAL(10,2) NOT NULL DEFAULT 0.00'],
+      ['worked_from', 'DATETIME NULL']
+    ];
+    for (const [name, definition] of extraJobCols) {
+      if (!jobCols.some((c) => c.Field === name)) {
+        await connection.query(`ALTER TABLE prod_schedule_jobs ADD COLUMN ${name} ${definition}`);
+      }
+    }
     await connection.query(`
       CREATE TABLE IF NOT EXISTS prod_machine_downtime (
         id INT NOT NULL AUTO_INCREMENT,
