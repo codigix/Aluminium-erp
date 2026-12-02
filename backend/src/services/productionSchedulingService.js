@@ -147,7 +147,28 @@ const listWorkOrders = async (search = '') => {
      LIMIT 200`,
     [like, like, like]
   );
+  // Scheduling progress per work order (jobs saved before the work-order link existed are matched by part code)
+  const [byWo] = await pool.query(
+    `SELECT work_order_id AS k, COUNT(*) AS jobs, SUM(status = 'DONE') AS done, SUM(status IN ('RUNNING', 'HOLD')) AS active
+     FROM prod_schedule_jobs WHERE work_order_id IS NOT NULL AND execution_type = 'IN_HOUSE' GROUP BY work_order_id`
+  );
+  const [byPart] = await pool.query(
+    `SELECT item_code AS k, COUNT(*) AS jobs, SUM(status = 'DONE') AS done, SUM(status IN ('RUNNING', 'HOLD')) AS active
+     FROM prod_schedule_jobs WHERE work_order_id IS NULL AND execution_type = 'IN_HOUSE' GROUP BY item_code`
+  );
+  const progressOf = (r) => {
+    const a = byWo.find((x) => x.k === r.id) || { jobs: 0, done: 0, active: 0 };
+    const b = byPart.find((x) => x.k === r.item_code) || { jobs: 0, done: 0, active: 0 };
+    const jobs = Number(a.jobs) + Number(b.jobs);
+    const done = Number(a.done || 0) + Number(b.done || 0);
+    const active = Number(a.active || 0) + Number(b.active || 0);
+    // NONE = not planned yet, PLANNED = planned but not started, IN_PROGRESS = running / on hold / partly done, COMPLETED = all jobs done
+    const scheduleStatus = !jobs ? 'NONE' : done === jobs ? 'COMPLETED' : active || done ? 'IN_PROGRESS' : 'PLANNED';
+    return { jobs, doneJobs: done, activeJobs: active, scheduleStatus };
+  };
+
   return rows.map((r) => ({
+    ...progressOf(r),
     id: r.id,
     woNumber: r.wo_number,
     part: r.item_code,
@@ -322,6 +343,8 @@ const createJob = async (data, userId) => {
   if (urgent && !DATETIME_RE.test(String(data.fixedStart || ''))) throw fail('Urgent job: start must be YYYY-MM-DD HH:MM');
   const baselineStart = DATETIME_RE.test(String(data.baselineStart || '')) ? data.baselineStart : null;
   const baselineEnd = DATETIME_RE.test(String(data.baselineEnd || '')) ? data.baselineEnd : null;
+  // Start time chosen on the form: the job will not start before it (any in-house job, not only urgent ones)
+  const fixedStart = !outsource && DATETIME_RE.test(String(data.fixedStart || '')) ? data.fixedStart : null;
 
   let sortNo = await nextSortNo(outsource ? null : data.machineId);
   if (urgent && data.beforeJobId) {
@@ -339,7 +362,7 @@ const createJob = async (data, userId) => {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
     [
       urgent ? 1 : 0,
-      urgent ? data.fixedStart : null,
+      fixedStart,
       outsource ? null : baselineStart,
       outsource ? null : baselineEnd,
       data.workOrderId || null,

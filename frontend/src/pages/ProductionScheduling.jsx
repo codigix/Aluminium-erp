@@ -182,7 +182,7 @@ const runSchedule = (jobs, machines, shifts, downtimes, mode, baseDate, nowAbs =
           result[j.id] = { segs: [...first.segs, ...rest.segs], start: first.start, end, dur: total, workedN: first.segs.length };
           cur = end;
         } else {
-          const notBefore = j.isUrgent && j.fixedStart ? absOf(baseDate, j.fixedStart) : 0;
+          const notBefore = j.fixedStart ? absOf(baseDate, j.fixedStart) : 0;
           const from = Math.max(cur, notBefore, j.status === 'HOLD' ? nowAbs : 0);
           const r = place(from, total, intervals);
           result[j.id] = { ...r, dur: total, workedN: 0 };
@@ -299,6 +299,7 @@ const ProductionScheduling = () => {
     try {
       await fn();
       await load();
+      api('/work-orders').then(setWorkOrders).catch(() => {}); // keep the part statuses (planned / done) up to date
       if (okText) say('ok', okText);
     } catch (e) {
       say('error', e.message);
@@ -495,6 +496,13 @@ const ProductionScheduling = () => {
       })),
     [setupRows, qtyN, jobMachineId]
   );
+  // Start time chosen on the form (empty = automatic: as soon as the machine is free). Urgent job: the hold time.
+  const startFixed = job.startAt ? job.startAt.replace('T', ' ') : urgentCtx ? urgentCtx.holdDt : null;
+  const toInputDt = (abs) => `${iso(addDays(baseDate, Math.floor(abs / DAY)))}T${hhmm(abs)}`;
+  const dtLabel = (abs) =>
+    `${addDays(baseDate, Math.floor(abs / DAY)).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}, ${hhmm(abs)}`;
+  const durHM = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(Math.round(min % 60)).padStart(2, '0')}`;
+
   // Preview = what will really happen (expected times). For an urgent job the running job is put on hold first
   // and the urgent job goes in front of it.
   const previewRun = useMemo(() => {
@@ -507,7 +515,7 @@ const ProductionScheduling = () => {
       cycleMin: r.cycle,
       actualMin: null,
       isUrgent: !!urgentCtx,
-      fixedStart: urgentCtx ? urgentCtx.holdDt : null
+      fixedStart: startFixed
     }));
     let list;
     if (urgentCtx) {
@@ -521,7 +529,7 @@ const ProductionScheduling = () => {
     } else list = [...inHouse, ...tmps];
     const res = runSchedule(list, machines, shifts, downtimes, 'actual', baseDate, nowAbs);
     return { previews: tmps.map((t) => res[t.id]), res };
-  }, [selSetup, isOutsource, rowsEff, inHouse, machines, shifts, downtimes, baseDate, nowAbs, urgentCtx]);
+  }, [selSetup, isOutsource, rowsEff, inHouse, machines, shifts, downtimes, baseDate, nowAbs, urgentCtx, startFixed]);
   const jobPreviews = previewRun.previews;
   // Jobs that the urgent job pushes later
   const urgentImpact =
@@ -607,7 +615,8 @@ const ProductionScheduling = () => {
               // Plan = how it looked when scheduled (never moves afterwards)
               baselineStart: jobPreviews[i] ? absToDt(jobPreviews[i].start) : null,
               baselineEnd: jobPreviews[i] ? absToDt(jobPreviews[i].end) : null,
-              ...(urgentCtx ? { isUrgent: true, fixedStart: urgentCtx.holdDt, beforeJobId: urgentCtx.heldId } : {})
+              fixedStart: startFixed,
+              ...(urgentCtx ? { isUrgent: true, beforeJobId: urgentCtx.heldId } : {})
             }
           });
         }
@@ -711,19 +720,50 @@ const ProductionScheduling = () => {
   };
   const moveJob = (id, direction) => run(() => api(`/jobs/${id}/move`, { method: 'POST', body: { direction } }));
   const removeJob = (id) => {
-    if (!window.confirm('Remove this job from the schedule?')) return;
+    const u = rows.find((x) => x.id === id);
+    // Removing an urgent job: the job(s) it put on hold go back exactly to how they were before
+    const gapOf = (h) => (h.a && h.a.workedN && h.a.segs.length > h.a.workedN ? [h.a.segs[h.a.workedN - 1].e, h.a.segs[h.a.workedN].s] : null);
+    const restore =
+      u && u.isUrgent
+        ? rows.filter((h) => {
+            if (h.id === id || h.machineId !== u.machineId) return false;
+            if (h.status === 'HOLD') return true;
+            const g = gapOf(h);
+            return g && u.a && u.a.start < g[1] && u.a.end > g[0];
+          })
+        : [];
+    const msg = restore.length
+      ? `Remove this urgent job?\n\n${restore.map((h) => h.operation).join(', ')} will go back to its previous time.`
+      : 'Remove this job from the schedule?';
+    if (!window.confirm(msg)) return;
     if (selectedId === id) setSelectedId(null);
-    run(() => api(`/jobs/${id}`, { method: 'DELETE' }), 'Job removed');
+    run(
+      async () => {
+        await api(`/jobs/${id}`, { method: 'DELETE' });
+        for (const h of restore) {
+          await api(`/jobs/${h.id}`, {
+            method: 'PUT',
+            body: { status: Number(h.workedMin || 0) > 0 ? 'RUNNING' : 'PENDING', workedMin: 0, workedFrom: null }
+          });
+        }
+      },
+      restore.length ? 'Urgent job removed — the held job is back to its previous time' : 'Job removed'
+    );
   };
-  const completeAt = (r, timeStr) => {
-    if (!timeStr) return;
-    let cand = Math.floor(r.a.start / DAY) * DAY + toMin(timeStr);
-    while (cand <= r.a.start) cand += DAY;
+  // Finish a job at a given end date-time ('YYYY-MM-DDTHH:MM'); returns true when saved
+  const completeAt = (r, dt) => {
+    if (!dt) return false;
+    const endAbs = absOf(baseDate, dt.replace('T', ' '));
+    if (endAbs <= r.a.start) {
+      say('error', `End time must be after the start (${stamp(r.a.start)})`);
+      return false;
+    }
     // a job that was on hold only counts the time after it restarted, plus what it ran before
     const restStart = r.a.workedN ? r.a.segs[r.a.workedN]?.s ?? r.a.start : r.a.start;
-    const mins = Number(r.workedMin || 0) + workMinBetween(restStart, cand, machineIntervals(shifts, downtimes, r.machineId, 'actual', baseDate));
-    patchJob(r.id, { actualMin: Math.round(mins), status: 'DONE' }, 'Actual time saved, later jobs re-planned');
+    const mins = Number(r.workedMin || 0) + workMinBetween(restStart, endAbs, machineIntervals(shifts, downtimes, r.machineId, 'actual', baseDate));
+    patchJob(r.id, { actualMin: Math.round(mins), status: 'DONE' }, 'Job done — later jobs re-planned');
     setFinishAt('');
+    return true;
   };
 
   const addDowntime = () => {
@@ -901,7 +941,7 @@ const ProductionScheduling = () => {
         {urgentCtx && (
           <div className="bg-rose-50 border border-rose-200 rounded-lg p-2.5 text-xs text-rose-800 flex items-start justify-between gap-2">
             <div>
-              ⚡ <b>Urgent job on {machineName(urgentCtx.machineId)}</b>, starts at <b>{urgentCtx.holdDt.slice(11)}</b>.
+              ⚡ <b>Urgent job on {machineName(urgentCtx.machineId)}</b>, starts at <b>{(startFixed || urgentCtx.holdDt).slice(11)}</b>.
               <div className="text-rose-700/90 mt-0.5">
                 {urgentCtx.alreadyHeld ? 'The job' : 'The running job'} <b>{urgentCtx.label}</b> {urgentCtx.alreadyHeld ? 'is already on hold' : `is put on hold (ran ${fmtDur(urgentCtx.worked)})`} and continues after the urgent job.
               </div>
@@ -913,8 +953,35 @@ const ProductionScheduling = () => {
         <label className="block"><b className="text-indigo-600">1</b> Part (from work orders)
           <select className={`${inputCls} block w-full`} value={job.woId} onChange={(e) => pickWorkOrder(e.target.value)}>
             <option value="">{workOrders.length ? 'Select part…' : 'No open work orders'}</option>
-            {workOrders.map((w) => <option key={w.id} value={w.id}>{w.part}{w.name ? ` — ${w.name}` : ''} • {w.woNumber} • Qty {w.qty}</option>)}
+            {[
+              ['NONE', 'To plan'],
+              ['PLANNED', 'Planned — not started'],
+              ['IN_PROGRESS', 'In progress'],
+              ['COMPLETED', 'Completed']
+            ].map(([key, title]) => {
+              const list = workOrders.filter((w) => (w.scheduleStatus || 'NONE') === key);
+              if (!list.length) return null;
+              return (
+                <optgroup key={key} label={`${title} (${list.length})`}>
+                  {list.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {key === 'COMPLETED' ? '✓ ' : key === 'IN_PROGRESS' ? '▶ ' : key === 'PLANNED' ? '• ' : ''}
+                      {w.part}{w.name ? ` — ${w.name}` : ''} • {w.woNumber} • Qty {w.qty}
+                      {w.jobs ? ` • ${w.doneJobs}/${w.jobs} jobs done` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              );
+            })}
           </select>
+          {selWo && (
+            <span className={`block mt-1 text-[10px] ${selWo.scheduleStatus === 'COMPLETED' ? 'text-emerald-600' : selWo.scheduleStatus === 'IN_PROGRESS' ? 'text-blue-600' : selWo.scheduleStatus === 'PLANNED' ? 'text-slate-600' : 'text-amber-600'}`}>
+              {selWo.scheduleStatus === 'COMPLETED' && `✓ Completed — all ${selWo.jobs} planned jobs are done. Plan again only for extra or rework pieces.`}
+              {selWo.scheduleStatus === 'IN_PROGRESS' && `▶ In progress — ${selWo.doneJobs} of ${selWo.jobs} jobs done, ${selWo.activeJobs} running / on hold.`}
+              {selWo.scheduleStatus === 'PLANNED' && `• Planned — ${selWo.jobs} job${selWo.jobs > 1 ? 's' : ''} waiting to start. Add another operation or the remaining quantity.`}
+              {(selWo.scheduleStatus || 'NONE') === 'NONE' && 'Not planned yet.'}
+            </span>
+          )}
         </label>
         <label className="block"><b className="text-indigo-600">2</b> Setup / operation
           <select className={`${inputCls} block w-full`} disabled={!setups.length} value={job.setup} onChange={(e) => pickOperation(e.target.value)}>
@@ -1014,6 +1081,46 @@ const ProductionScheduling = () => {
               <span>Total <b className="text-indigo-700">{fmtDur(jobTotalAll)}</b>{rowsEff.length > 1 && <span className="text-slate-400"> ({rowsEff.map((r) => fmtDur(r.setup + r.qty * r.cycle)).join(' + ')})</span>}</span>
               {opName(jobOperatorId) && <span>Operator <b>{opName(jobOperatorId)}</b></span>}
             </div>
+          </div>
+        )}
+        {selSetup && !isOutsource && (
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-[1fr_auto_1fr_auto_1fr] items-end gap-2 rounded-lg border-2 border-indigo-200 bg-white p-2.5">
+              <label className="text-[11px] text-slate-500">
+                <b className="text-indigo-600">6</b> <span className="font-medium text-slate-700">Start time</span>
+                <input
+                  type="datetime-local"
+                  className={`${inputCls} block w-full mt-1`}
+                  value={job.startAt || (jobPreviews[0] ? toInputDt(jobPreviews[0].start) : '')}
+                  onChange={(e) => setJob({ ...job, startAt: e.target.value })}
+                />
+              </label>
+              <span className="pb-2 text-slate-300">+</span>
+              <div className="text-[11px] text-slate-500">
+                <span className="font-medium text-slate-700">Planned duration</span>
+                <div className="mt-1 h-8 px-2 flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800">
+                  <Clock size={13} className="text-slate-400" /> {durHM(jobTotalAll)}
+                </div>
+              </div>
+              <span className="pb-2 text-indigo-400">→</span>
+              <div className="text-[11px] text-slate-500">
+                <span className="font-medium text-indigo-700">End time</span> <span className="text-slate-400">(auto)</span>
+                <div className="mt-1 h-8 px-2 flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-800">
+                  <Clock size={13} className="text-indigo-400" /> {jobPreviews.length ? dtLabel(jobPreviews[jobPreviews.length - 1].end) : '—'}
+                </div>
+              </div>
+            </div>
+            {jobPreviews.length > 0 && (
+              <div className="flex items-start justify-between gap-2 rounded-md bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-slate-600">
+                <span>
+                  ℹ Starts <b>{dtLabel(jobPreviews[0].start)}</b> + {durHM(jobTotalAll)} = ends <b>{dtLabel(jobPreviews[jobPreviews.length - 1].end)}</b>
+                  {startFixed && jobPreviews[0].start > absOf(baseDate, startFixed) && (
+                    <span className="block text-amber-700">The machine is busy until {dtLabel(jobPreviews[0].start)}, so the job starts then.</span>
+                  )}
+                </span>
+                {job.startAt && <button className="shrink-0 text-indigo-600 hover:underline" onClick={() => setJob({ ...job, startAt: '' })}>Auto</button>}
+              </div>
+            )}
           </div>
         )}
         {urgentCtx && selSetup && !isOutsource && (
@@ -1527,19 +1634,29 @@ const ProductionScheduling = () => {
                   </div>
                 )}
                 <div className="border border-slate-200 rounded-md p-2 space-y-2">
-                  <div className="font-medium text-slate-700">Job finished?</div>
-                  <div className="flex items-center gap-2">
-                    <input type="time" className={`${inputCls} flex-1`} value={finishAt} onChange={(e) => setFinishAt(e.target.value)} />
-                    <button className={btnPrimary} disabled={!finishAt} onClick={() => { completeAt(sel, finishAt); closeJob(); }}><Check size={13} /> Finished at</button>
+                  <div className="font-medium text-slate-700">Job finished? <span className="font-normal text-slate-400">— enter the end date and time</span></div>
+                  <div className="flex items-end gap-2">
+                    <label className="flex-1 text-[11px] text-slate-500">End time
+                      <input
+                        type="datetime-local"
+                        className={`${inputCls} block w-full`}
+                        value={finishAt || toInputDt(sel.a.end)}
+                        onChange={(e) => setFinishAt(e.target.value)}
+                      />
+                    </label>
+                    <button className={btnPrimary} onClick={() => { if (completeAt(sel, finishAt || toInputDt(sel.a.end))) closeJob(); }}><Check size={13} /> Mark done</button>
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    Started {stamp(sel.a.start)} • expected end {stamp(sel.a.end)}
+                    {(() => {
+                      const endAbs = absOf(baseDate, (finishAt || toInputDt(sel.a.end)).replace('T', ' '));
+                      const diff = endAbs - sel.a.end;
+                      return diff === 0 ? null : <span className={diff > 0 ? 'text-rose-600' : 'text-emerald-600'}> • {diff > 0 ? `${fmtDur(diff)} later` : `${fmtDur(-diff)} earlier`} than expected</span>;
+                    })()}
                   </div>
                   <div className="flex items-center gap-2">
-                    <input type="number" min="0" className={`${inputCls} flex-1`} placeholder={`Actual minutes (plan ${Math.round(sel.planned)})`} value={actualInput} onChange={(e) => setActualInput(e.target.value)} />
+                    <input type="number" min="0" className={`${inputCls} flex-1`} placeholder={`Or actual minutes (plan ${Math.round(sel.planned)})`} value={actualInput} onChange={(e) => setActualInput(e.target.value)} />
                     <button className={btnGhost} disabled={actualInput === ''} onClick={() => { patchJob(sel.id, { actualMin: Number(actualInput), status: 'DONE' }, 'Actual time saved, later jobs re-planned'); closeJob(); }}>Save</button>
-                  </div>
-                  <div className="flex gap-2">
-                    <button className={`${btnGhost} flex-1`} onClick={() => patchJob(sel.id, { actualMin: Math.round((sel.actualMin ?? sel.planned) + 15) })}>+15m extra</button>
-                    <button className={`${btnGhost} flex-1`} onClick={() => patchJob(sel.id, { actualMin: Math.round((sel.actualMin ?? sel.planned) + 30) })}>+30m extra</button>
-                    <button className={`${btnGhost} flex-1`} onClick={() => { patchJob(sel.id, { actualMin: null, status: 'DONE' }, 'Marked done as planned'); closeJob(); }}>As planned</button>
                   </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
