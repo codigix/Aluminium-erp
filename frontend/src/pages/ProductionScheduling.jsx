@@ -363,7 +363,9 @@ const ProductionScheduling = () => {
     });
     return map;
   }, [inHouse]);
-  const colorOf = (j) => opColor[`${j.part}|${j.operation}`] || PALETTE[0];
+  // urgent jobs always use their own red colour so they stand out; other jobs get a colour per part/setup
+  const URGENT_COLOR = '#e11d48';
+  const colorOf = (j) => (j.isUrgent ? URGENT_COLOR : opColor[`${j.part}|${j.operation}`] || PALETTE[0]);
 
   const opName = (id) => operators.find((o) => o.id === id)?.name || '';
   const machineName = (id) => machines.find((m) => m.id === id)?.name || '—';
@@ -498,6 +500,18 @@ const ProductionScheduling = () => {
   );
   // Start time chosen on the form (empty = automatic: as soon as the machine is free). Urgent job: the hold time.
   const startFixed = job.startAt ? job.startAt.replace('T', ' ') : urgentCtx ? urgentCtx.holdDt : null;
+  // The running job stops exactly when the urgent job starts: what it ran until then is kept,
+  // and the rest runs after the urgent job (1. original part  2. urgent job  3. original resumes)
+  const heldPatch = useMemo(() => {
+    if (!urgentCtx || urgentCtx.alreadyHeld) return null;
+    const h = rows.find((r) => r.id === urgentCtx.heldId);
+    if (!h || !h.a) return { worked: urgentCtx.worked, workedFrom: urgentCtx.workedFrom };
+    const at = startFixed ? absOf(baseDate, startFixed) : nowAbs;
+    const holdAbs = Math.min(Math.max(at, h.a.start), h.a.end);
+    const worked = Math.round(workMinBetween(h.a.start, holdAbs, machineIntervals(shifts, downtimes, h.machineId, 'actual', baseDate)));
+    return { worked, workedFrom: worked > 0 ? absToDt(h.a.start) : null };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urgentCtx, rows, startFixed, nowAbs, shifts, downtimes, baseDate]);
   const toInputDt = (abs) => `${iso(addDays(baseDate, Math.floor(abs / DAY)))}T${hhmm(abs)}`;
   const dtLabel = (abs) =>
     `${addDays(baseDate, Math.floor(abs / DAY)).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}, ${hhmm(abs)}`;
@@ -523,13 +537,13 @@ const ProductionScheduling = () => {
       inHouse.forEach((j) => {
         if (j.id === urgentCtx.heldId) {
           list.push(...tmps);
-          list.push({ ...j, status: 'HOLD', workedMin: urgentCtx.worked, workedFrom: urgentCtx.workedFrom });
+          list.push({ ...j, status: 'HOLD', workedMin: heldPatch ? heldPatch.worked : urgentCtx.worked, workedFrom: heldPatch ? heldPatch.workedFrom : urgentCtx.workedFrom });
         } else list.push(j);
       });
     } else list = [...inHouse, ...tmps];
     const res = runSchedule(list, machines, shifts, downtimes, 'actual', baseDate, nowAbs);
     return { previews: tmps.map((t) => res[t.id]), res };
-  }, [selSetup, isOutsource, rowsEff, inHouse, machines, shifts, downtimes, baseDate, nowAbs, urgentCtx, startFixed]);
+  }, [selSetup, isOutsource, rowsEff, inHouse, machines, shifts, downtimes, baseDate, nowAbs, urgentCtx, startFixed, heldPatch]);
   const jobPreviews = previewRun.previews;
   // Jobs that the urgent job pushes later
   const urgentImpact =
@@ -596,7 +610,7 @@ const ProductionScheduling = () => {
       } else {
         // urgent job: first put the running job on hold (it keeps the time it already ran)
         if (urgentCtx && !urgentCtx.alreadyHeld) {
-          await api(`/jobs/${urgentCtx.heldId}`, { method: 'PUT', body: { status: 'HOLD', workedMin: urgentCtx.worked, workedFrom: urgentCtx.workedFrom } });
+          await api(`/jobs/${urgentCtx.heldId}`, { method: 'PUT', body: { status: 'HOLD', workedMin: heldPatch.worked, workedFrom: heldPatch.workedFrom } });
         }
         // one job per setup, created in order so they run one after another
         for (let i = 0; i < rowsEff.length; i += 1) {
@@ -855,7 +869,7 @@ const ProductionScheduling = () => {
         const w = pct(sg.e) - l;
         if (w <= 0.15) return null;
         // dashed = still only expected: a pending job, or the part of a held job that runs after the hold
-        const projected = mode === 'actual' && (r.status === 'PENDING' || (r.status === 'HOLD' && i >= (r.a.workedN || 0)));
+        const projected = !(r.isUrgent && force) && mode === 'actual' && (r.status === 'PENDING' || (r.status === 'HOLD' && i >= (r.a.workedN || 0)));
         const late = mode === 'actual' && sg.e > (r.p ? r.p.end : sg.e);
         return (
           <div
@@ -943,7 +957,7 @@ const ProductionScheduling = () => {
             <div>
               ⚡ <b>Urgent job on {machineName(urgentCtx.machineId)}</b>, starts at <b>{(startFixed || urgentCtx.holdDt).slice(11)}</b>.
               <div className="text-rose-700/90 mt-0.5">
-                {urgentCtx.alreadyHeld ? 'The job' : 'The running job'} <b>{urgentCtx.label}</b> {urgentCtx.alreadyHeld ? 'is already on hold' : `is put on hold (ran ${fmtDur(urgentCtx.worked)})`} and continues after the urgent job.
+                {urgentCtx.alreadyHeld ? 'The job' : 'The running job'} <b>{urgentCtx.label}</b> {urgentCtx.alreadyHeld ? 'is already on hold' : `is put on hold at ${(startFixed || urgentCtx.holdDt).slice(11)} after running ${fmtDur(heldPatch ? heldPatch.worked : urgentCtx.worked)}`} and continues after the urgent job.
               </div>
             </div>
             <button className="text-rose-400 hover:text-rose-700" onClick={() => setUrgentCtx(null)} title="Cancel urgent job"><X size={14} /></button>
@@ -1281,7 +1295,13 @@ const ProductionScheduling = () => {
                     // An urgent job that interrupted a held job is shown on the held job's own line (in its gap)
                     const mine = dayRows.filter((r) => r.machineId === m.id);
                     const gapOf = (h) => (h.a && h.a.workedN && h.a.segs.length > h.a.workedN ? [h.a.segs[h.a.workedN - 1].e, h.a.segs[h.a.workedN].s] : null);
-                    const heldOf = (u) => (u.isUrgent && u.a ? mine.find((h) => h.id !== u.id && gapOf(h) && u.a.start < gapOf(h)[1] && u.a.end > gapOf(h)[0]) : null);
+                    // the job an urgent job put on hold: a HOLD job, or a job whose gap the urgent job sits in; the nearest one wins
+                    const restStartOf = (h) => (h.a.workedN && h.a.segs[h.a.workedN] ? h.a.segs[h.a.workedN].s : h.a.start);
+                    const heldOf = (u) => {
+                      if (!u.isUrgent || !u.a) return null;
+                      const cands = mine.filter((h) => h.id !== u.id && !h.isUrgent && h.a && (h.status === 'HOLD' || (gapOf(h) && u.a.start < gapOf(h)[1] && u.a.end > gapOf(h)[0])));
+                      return cands.sort((a, b) => Math.abs(restStartOf(a) - u.a.end) - Math.abs(restStartOf(b) - u.a.end))[0] || null;
+                    };
                     const merged = new Set(mine.filter((u) => heldOf(u)).map((u) => u.id));
                     return mine
                       .filter((r) => !merged.has(r.id))
