@@ -1869,7 +1869,10 @@ const POMaterialRequest = () => {
                                       const stockWeight = parseFloat(item.total_weight || 0);
 
                                       if (rem <= 0 && remW <= 0) return null;
-                                      const isStockAvailable = (stockVal + 0.0001) >= rem && (stockWeight + 0.0001) >= remW;
+                                      // QC-accepted tolerance stock: the accepted qty decides (no extra weight test)
+                                      const isStockAvailable = item.tolerance_stock
+                                        ? (stockVal + 0.0001) >= rem
+                                        : (stockVal + 0.0001) >= rem && (stockWeight + 0.0001) >= remW;
                                       return (
                                         <span className={`px-2 py-0.5 rounded text-[10px] border ${isStockAvailable
                                             ? 'bg-emerald-50/50 text-emerald-500 border-emerald-100/50'
@@ -1883,6 +1886,7 @@ const POMaterialRequest = () => {
                                       <div className="mt-1 max-w-[190px] px-2 py-1 rounded border border-amber-200 bg-amber-50 text-[10px] leading-snug text-amber-800 text-left">
                                         <div className="font-semibold">Accepted with tolerance</div>
                                         <div className="font-mono">Received: {formatDimensions({ ...item, ...item.tolerance_stock.received }) || '—'}</div>
+                                        <div>QC accepted: {Number(item.tolerance_stock.accepted_qty || 0)} Nos · {Number(item.tolerance_stock.accepted_weight || 0).toFixed(3)} KG</div>
                                         {item.tolerance_stock.reason && <div>Reason: {item.tolerance_stock.reason}</div>}
                                       </div>
                                     )}

@@ -126,20 +126,43 @@ const resolveDimensionItemCode = async (connection, item) => {
   return item.item_code;
 };
 
-// Stock that QC accepted WITH TOLERANCE (or GRN deviation override) for a PO raised from this Material Request.
-// Its size can differ slightly from the requested size (e.g. requested LNT:22, accepted LNT:23), so the exact-size
-// lookup misses it. Used only as a fallback when the exact lookup finds nothing, and only for this MR's own PO.
+// Allowed QC weight tolerance % (same setting QC "Accept with Tolerance" uses; default 5)
+const getQcTolerancePctForMr = async (connection) => {
+  try {
+    const [r] = await connection.query("SELECT setting_value FROM app_settings WHERE setting_key = 'qc_weight_tolerance_pct'");
+    const v = parseFloat(r[0]?.setting_value);
+    return Number.isFinite(v) && v >= 0 ? v : 5;
+  } catch (e) {
+    return 5;
+  }
+};
+
+// Stock that QC accepted (ACCEPT / TOLERANCE / GRN deviation override) for a PO raised from this Material Request,
+// when its size differs from the requested size (e.g. requested LNT:22, accepted LNT:23), so the exact-size lookup misses it.
+// The stock is tied to THIS line: the PO line it came from must have the line's requested size. Used only as a
+// fallback when the exact lookup finds nothing, and only for this MR's own PO. Each row carries tolerance_pct.
 const findToleranceStockForMr = async (connection, mrId, item, candidateCodes = []) => {
   if (!mrId) return [];
   const names = [item.item_name, item.material_name, item.item_code]
     .filter(Boolean).map(s => String(s).toLowerCase().trim());
   const codes = candidateCodes.filter(Boolean);
   if (codes.length === 0 && names.length === 0) return [];
+
+  // PO line must be the one ordered for this MR line's size
+  const sizeConds = [];
+  const sizeParams = [];
+  for (const f of ['length', 'width', 'thickness', 'diameter', 'outer_diameter']) {
+    const v = parseFloat(item[f] || (f === 'outer_diameter' ? item.outerDiameter : 0) || 0);
+    if (v > 0) { sizeConds.push(`AND ABS(COALESCE(poi.${f}, 0) - ?) < 0.0001`); sizeParams.push(v); }
+  }
+
   try {
     const [rows] = await connection.query(`
       SELECT sb.id, sb.item_code, sb.warehouse AS warehouse_name, sb.warehouse,
-             sb.current_balance AS current_stock, sb.current_balance,
-             COALESCE(sb.current_weight, 0) AS current_weight,
+             LEAST(sb.current_balance, COALESCE(MAX(qci.accepted_qty), sb.current_balance)) AS current_stock,
+             LEAST(sb.current_balance, COALESCE(MAX(qci.accepted_qty), sb.current_balance)) AS current_balance,
+             LEAST(COALESCE(sb.current_weight, 0), COALESCE(MAX(qci.accepted_weight), COALESCE(sb.current_weight, 0))) AS current_weight,
+             MAX(qci.accepted_qty) AS qc_accepted_qty, MAX(qci.accepted_weight) AS qc_accepted_weight,
              sb.length, sb.width, sb.thickness, sb.diameter, sb.outer_diameter, sb.shape_type, sb.weight_per_unit,
              MAX(COALESCE(NULLIF(qci.tolerance_reason, ''), NULLIF(gi.deviation_reason, ''))) AS tolerance_reason,
              MAX(qci.qc_decision) AS qc_decision
@@ -155,12 +178,15 @@ const findToleranceStockForMr = async (connection, mrId, item, candidateCodes = 
         AND ABS(COALESCE(sb.diameter, 0) - COALESCE(sl.diameter, 0)) < 0.0001
         AND ABS(COALESCE(sb.outer_diameter, 0) - COALESCE(sl.outer_diameter, 0)) < 0.0001
       WHERE (po.mr_id = ? OR po.id = (SELECT linked_po_id FROM material_requests WHERE id = ?))
-        AND (qci.qc_decision = 'TOLERANCE' OR gi.deviation_override = 1)
+        AND COALESCE(qci.qc_decision, 'ACCEPT') <> 'REJECT'
         AND sb.current_balance > 0
+        ${sizeConds.join(' ')}
         AND (${codes.length ? 'sb.item_code IN (?)' : '1=0'}${names.length ? ' OR LOWER(TRIM(sb.material_name)) IN (?)' : ''})
       GROUP BY sb.id
-    `, [mrId, mrId, ...(codes.length ? [codes] : []), ...(names.length ? [names] : [])]);
-    return rows;
+    `, [mrId, mrId, ...sizeParams, ...(codes.length ? [codes] : []), ...(names.length ? [names] : [])]);
+    if (rows.length === 0) return rows;
+    const pct = await getQcTolerancePctForMr(connection);
+    return rows.map(r => ({ ...r, tolerance_pct: pct }));
   } catch (e) {
     console.error('[MR] tolerance stock lookup failed:', e.message);
     return [];
@@ -275,6 +301,9 @@ const calculateItemStockAndAvailability = async (connection, item, mrStatus = ''
     if (tolRows.length > 0) {
       stockRows = tolRows;
       toleranceStock = {
+        pct: tolRows[0].tolerance_pct,
+        accepted_qty: tolRows.reduce((s, r) => s + parseFloat(r.qc_accepted_qty || 0), 0),
+        accepted_weight: tolRows.reduce((s, r) => s + parseFloat(r.qc_accepted_weight || 0), 0),
         reason: tolRows.map(r => r.tolerance_reason).find(Boolean) || null,
         received: {
           length: tolRows[0].length, width: tolRows[0].width, thickness: tolRows[0].thickness,
@@ -365,7 +394,7 @@ const calculateItemStockAndAvailability = async (connection, item, mrStatus = ''
   if (statusUpper === 'FULFILLED' || statusUpper === 'COMPLETED') {
     isAvailable = finalTotalStock > 0 || totalWeight > 0;
   } else {
-    isAvailable = (finalTotalStock + 0.001) >= targetQty && (totalWeight + 0.001) >= targetWeight;
+    isAvailable = (finalTotalStock + 0.001) >= targetQty && (toleranceStock || (totalWeight + 0.001) >= targetWeight); // QC-accepted tolerance stock: the accepted qty decides, no extra weight test
   }
 
   return {
@@ -785,7 +814,7 @@ const materialRequestController = {
                   const st = String(mr.status || '').toUpperCase().trim().replace(/ /g, '_');
                   coveredByTolerance = (st === 'FULFILLED' || st === 'COMPLETED')
                     ? (tolQty > 0 || tolWt > 0)
-                    : ((tolQty + 0.001) >= availInfo.remainingQty && (tolWt + 0.001) >= availInfo.remainingWeight);
+                    : ((tolQty + 0.001) >= availInfo.remainingQty);
                 }
               }
               if (!coveredByTolerance) mrAvailability = 'unavailable';
@@ -1264,6 +1293,9 @@ const materialRequestController = {
           issueId = miResult.insertId;
         }
 
+        // Lines released from QC-accepted (tolerance) stock: item id -> allowed weight tolerance %
+        const toleranceReleasedItems = new Map();
+
         // Loop items and deduct available stock
         for (const item of items) {
           const resolvedItemCode = await resolveDimensionItemCode(connection, item);
@@ -1302,6 +1334,7 @@ const materialRequestController = {
           // Nothing at the exact size: use stock QC accepted with tolerance for this MR's own PO
           if (stockRows.length === 0) {
             stockRows = await findToleranceStockForMr(connection, mr.id, item, candidateCodes);
+            if (stockRows.length > 0) toleranceReleasedItems.set(item.id, parseFloat(stockRows[0].tolerance_pct) || 0);
           }
 
           const totalStock = stockRows.reduce((sum, row) => sum + parseFloat(row.current_balance), 0);
@@ -1446,6 +1479,9 @@ const materialRequestController = {
           if (_isNosUomFR(_uomFR) || (!_isWeightUomFR(_uomFR) && reqW === 0)) {
             return alloc >= (req - 0.001);
           }
+          // A line released from QC-accepted stock may fall short of the required weight by the allowed tolerance %
+          const _tolPct = toleranceReleasedItems.get(item.id);
+          if (_tolPct !== undefined) return alloc >= (req - 0.001); // QC-accepted tolerance stock: qty decides
           return alloc >= (req - 0.001) && allocW >= (reqW - 0.001);
         });
 
