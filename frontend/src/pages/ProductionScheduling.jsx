@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  ChevronDown, Search,
   CalendarClock, ChevronLeft, ChevronRight, Clock, Gauge, AlertTriangle, CheckCircle2, Plus, Trash2,
   ArrowUp, ArrowDown, Truck, Wrench, Users, BarChart3, Timer, Activity, Play, Check, X, RefreshCw, Sun, Moon
 } from 'lucide-react';
@@ -208,6 +210,139 @@ const inputCls = 'h-8 px-2 text-xs border border-slate-200 rounded-md bg-white f
 const btnPrimary = 'h-8 px-3 text-xs rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 flex items-center justify-center gap-1';
 const btnGhost = 'h-8 px-2.5 text-xs rounded-md border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center gap-1';
 
+// Searchable dropdown: click, type to filter, arrows + Enter or click to pick.
+// options: [{ value, label, group? }]; onChange gets the picked value as a string.
+const SearchSelect = ({ value, onChange, options, placeholder = 'Select…', disabled = false, className = '', small = false }) => {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const [hi, setHi] = useState(0);
+  const [pos, setPos] = useState(null);
+  const btnRef = useRef(null);
+  const boxRef = useRef(null);
+  const activeRef = useRef(null);
+  const current = options.find((o) => String(o.value) === String(value ?? ''));
+  const filtered = useMemo(() => {
+    const t = q.trim().toLowerCase();
+    return t ? options.filter((o) => `${o.label} ${o.group || ''}`.toLowerCase().includes(t)) : options;
+  }, [options, q]);
+
+  const openList = () => {
+    if (disabled || !btnRef.current) return;
+    const r = btnRef.current.getBoundingClientRect();
+    const below = window.innerHeight - r.bottom;
+    const up = below < 280 && r.top > below;
+    setPos({ left: r.left, width: Math.max(r.width, 240), top: up ? undefined : r.bottom + 2, bottom: up ? window.innerHeight - r.top + 2 : undefined, maxH: Math.max(160, Math.min(340, (up ? r.top : below) - 16)) });
+    setQ('');
+    const idx = options.findIndex((o) => String(o.value) === String(value ?? ''));
+    setHi(Math.max(idx, 0));
+    setOpen(true);
+  };
+  const pick = (o) => {
+    if (!o || o.disabled) return; // disabled options (e.g. a busy operator) cannot be chosen
+    setOpen(false);
+    onChange(String(o.value));
+  };
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDown = (e) => {
+      if (boxRef.current?.contains(e.target) || btnRef.current?.contains(e.target)) return;
+      setOpen(false);
+    };
+    const onScroll = (e) => {
+      if (boxRef.current?.contains(e.target)) return;
+      setOpen(false);
+    };
+    const onResize = () => setOpen(false);
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [open]);
+  useEffect(() => {
+    if (open && activeRef.current) activeRef.current.scrollIntoView({ block: 'nearest' });
+  }, [hi, open, q]);
+
+  const onKey = (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); setHi((h) => Math.min(h + 1, filtered.length - 1)); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setHi((h) => Math.max(h - 1, 0)); }
+    else if (e.key === 'Enter') { e.preventDefault(); pick(filtered[hi]); }
+    else if (e.key === 'Escape') { e.preventDefault(); setOpen(false); }
+  };
+
+  let lastGroup = null;
+  return (
+    <>
+      {/* The field itself is the search box: click it and type */}
+      <div
+        ref={btnRef}
+        className={`${small ? 'h-7 text-[11px]' : 'h-8 text-xs'} flex items-center gap-1.5 w-full px-2 border rounded-md focus-within:ring-2 focus-within:ring-indigo-200 ${open ? 'border-indigo-400 bg-white' : 'border-slate-200 bg-white'} ${disabled ? 'bg-slate-50 opacity-70' : 'cursor-text'} ${className}`}
+      >
+        <Search size={12} className="shrink-0 text-slate-400" />
+        <input
+          type="text"
+          autoComplete="off"
+          disabled={disabled}
+          value={open ? q : current ? current.label : ''}
+          placeholder={open ? (current ? current.label : 'Type to search…') : placeholder}
+          onFocus={() => { if (!open) openList(); }}
+          onClick={() => { if (!open) openList(); }}
+          onChange={(e) => { if (!open) openList(); setQ(e.target.value); setHi(0); }}
+          onKeyDown={(e) => {
+            if (!open && (e.key === 'ArrowDown' || e.key === 'Enter')) { e.preventDefault(); openList(); return; }
+            if (!open && e.key.length === 1 && !e.ctrlKey && !e.metaKey) openList(); // typing starts a fresh search
+            if (e.key === 'Tab') { setOpen(false); return; }
+            if (open) onKey(e);
+          }}
+          className="flex-1 min-w-0 h-full bg-transparent focus:outline-none truncate placeholder:text-slate-400 disabled:cursor-not-allowed"
+        />
+        {open && <span className="shrink-0 text-[10px] text-slate-400">{filtered.length}</span>}
+        <ChevronDown size={12} className={`shrink-0 text-slate-400 cursor-pointer ${open ? 'rotate-180' : ''}`} onClick={() => !disabled && (open ? setOpen(false) : openList())} />
+      </div>
+      {open && pos && createPortal(
+        <div
+          ref={boxRef}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          style={{ position: 'fixed', left: pos.left, width: pos.width, top: pos.top, bottom: pos.bottom, maxHeight: pos.maxH, zIndex: 9999 }}
+          className="flex flex-col bg-white border border-slate-200 rounded-lg shadow-xl overflow-hidden text-xs"
+        >
+          <div className="overflow-y-auto">
+            {!filtered.length && <div className="px-3 py-3 text-slate-400">No match</div>}
+            {filtered.map((o, i) => {
+              const header = o.group && o.group !== lastGroup ? <div key={`g${o.group}`} className="px-2 pt-1.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400 bg-slate-50">{o.group}</div> : null;
+              lastGroup = o.group || null;
+              const isSel = String(o.value) === String(value ?? '');
+              return (
+                <React.Fragment key={`${o.value}-${i}`}>
+                  {header}
+                  <div
+                    ref={i === hi ? activeRef : null}
+                    onMouseEnter={() => setHi(i)}
+                    onClick={() => pick(o)}
+                    title={o.disabled ? 'Not available' : undefined}
+                    className={`px-2 py-1.5 ${o.disabled ? 'cursor-not-allowed text-slate-400 bg-slate-50 line-through decoration-slate-300' : `cursor-pointer ${i === hi ? 'bg-indigo-50' : ''} ${isSel ? 'text-indigo-700 font-medium' : 'text-slate-700'}`}`}
+                  >
+                    {o.label}
+                  </div>
+                </React.Fragment>
+              );
+            })}
+          </div>
+        </div>,
+        document.body
+      )}
+    </>
+  );
+};
+
+// Grey pulsing placeholder used inside tables / lists while data is loading
+const Skel = ({ className = '', style }) => <div className={`animate-pulse rounded bg-slate-200/80 ${className}`} style={style} />;
+
 const Kpi = ({ icon: Icon, label, value, sub, tone = 'indigo' }) => {
   const tones = { indigo: 'bg-indigo-50 text-indigo-600', emerald: 'bg-emerald-50 text-emerald-600', amber: 'bg-amber-50 text-amber-600', rose: 'bg-rose-50 text-rose-600', sky: 'bg-sky-50 text-sky-600' };
   return (
@@ -255,6 +390,7 @@ const ProductionScheduling = () => {
   const [machineFilter, setMachineFilter] = useState('ALL');
   const [selectedId, setSelectedId] = useState(null);
   const [workOrders, setWorkOrders] = useState([]);
+  const [asmId, setAsmId] = useState(''); // assembly (or single part) chosen in the first field of the job form
   const [setups, setSetups] = useState([]);
   const [job, setJob] = useState({ woId: '', setup: '', qty: 1, machineId: '', operatorId: '', vendor: '', dueDate: '' });
   const [dt, setDt] = useState({ machineId: '', date: baseDate, start: '10:00', end: '10:30', planned: true, reason: DOWNTIME_REASONS[5] });
@@ -507,6 +643,12 @@ const ProductionScheduling = () => {
 
   /* ---------------------------- plan a job ---------------------------- */
   const selWo = workOrders.find((w) => String(w.id) === String(job.woId));
+  // Assembly -> part: a work order with a parent is a part of that assembly; work orders without one are the assemblies / single parts
+  const woIds = new Set(workOrders.map((w) => String(w.id)));
+  const asmList = workOrders.filter((w) => !w.parentWoId || !woIds.has(String(w.parentWoId)));
+  const partsOf = (asmId) => workOrders.filter((w) => w.parentWoId && String(w.parentWoId) === String(asmId));
+  const selAsm = asmList.find((w) => String(w.id) === String(asmId));
+  const asmParts = selAsm ? partsOf(selAsm.id) : [];
   const selSetup = setups.find((s) => s.name === job.setup);
   const isOutsource = selSetup?.outsource;
   const qtyN = Math.max(Number(job.qty) || 0, 0);
@@ -515,15 +657,19 @@ const ProductionScheduling = () => {
     const mine = inHouse.filter((j) => j.machineId === machineId && plan[j.id]);
     return mine.length ? Math.max(...mine.map((j) => plan[j.id].end)) : viewStart;
   };
+  // Machines of this operation as set in Operation Master (e.g. Assembly Fitment -> only the Assembly Fitment workstation)
+  const ownMachines = selSetup && !isOutsource && selSetup.workstationIds?.length ? machines.filter((m) => selSetup.workstationIds.includes(m.id)) : [];
   const sameType = selSetup && !isOutsource ? machines.filter((m) => m.type === selSetup.type) : [];
   // Urgent job: the machine is fixed (the one whose running job is put on hold)
   const candidates = urgentCtx
     ? machines.filter((m) => m.id === urgentCtx.machineId)
-    : sameType.length
-      ? sameType
-      : selSetup && !isOutsource
-        ? machines
-        : [];
+    : ownMachines.length
+      ? ownMachines
+      : sameType.length
+        ? sameType
+        : selSetup && !isOutsource
+          ? machines
+          : [];
   const bestId = candidates.length ? [...candidates].sort((a, b) => machineFreeAt(a.id) - machineFreeAt(b.id))[0].id : '';
   const jobMachineId = urgentCtx
     ? urgentCtx.machineId
@@ -634,6 +780,14 @@ const ProductionScheduling = () => {
     return `${o.name} — busy ${fmtDur(ld.mins)}, till ${stamp(ld.until)}${clash && clash.length ? ' ⚠ clash' : ''}`;
   };
   const newJobWindow = jobPreviews.length ? [jobPreviews[0].start, jobPreviews[jobPreviews.length - 1].end] : [null, null];
+  // An operator cannot work two jobs at the same time: jobs of theirs that overlap the given time window
+  const operatorClash = (opId, winStart, winEnd, excludeIds = []) =>
+    opId == null || opId === '' || winStart == null ? [] : clashesWith(operatorLoad(Number(opId), excludeIds), winStart, winEnd) || [];
+  const clashText = (list) => list.map((r) => `${machineName(r.machineId)} ${hhmm(r.a.start)}–${hhmm(r.a.end)}`).join(', ');
+  // New job: the held job (urgent case) is paused by this job, so it does not count against its own operator
+  const planExclude = urgentCtx ? [urgentCtx.heldId] : [];
+  const planClashes = rowsEff.map((_, i) => ({ opId: rowOperatorId(i), list: operatorClash(rowOperatorId(i), jobPreviews[i]?.start, jobPreviews[i]?.end, planExclude) }));
+  const planBlocked = planClashes.find((c) => c.list.length > 0) || null;
   const setRow = (i, patch) => setSetupRows((prev) => prev.map((r, k) => (k === i ? { ...r, ...patch } : r)));
   const addSetupRow = () => setSetupRows((prev) => [...prev, { cycle: prev.length ? prev[prev.length - 1].cycle : '', setup: 0, qty: '', machineId: '' }]);
   const removeSetupRow = (i) => setSetupRows((prev) => prev.filter((_, k) => k !== i));
@@ -643,6 +797,13 @@ const ProductionScheduling = () => {
     const balance = s && selWo ? Math.max(selWo.qty - (s.plannedQty || 0), 0) : 0;
     setJob({ ...job, setup: name, machineId: '', operatorId: '', qty: balance > 0 ? balance : selWo ? selWo.qty : job.qty });
     setSetupRows(s && !s.outsource ? [{ cycle: s.cycleMin, setup: s.setupMin, qty: '', machineId: '' }] : []);
+  };
+
+  // First field: choose the assembly. With sub-parts, the Part field appears next; a single part is selected straight away.
+  const pickAssembly = (id) => {
+    setAsmId(id);
+    if (id && !partsOf(id).length) pickWorkOrder(id);
+    else pickWorkOrder('');
   };
 
   const pickWorkOrder = async (id) => {
@@ -658,7 +819,14 @@ const ProductionScheduling = () => {
       }
     }
   };
-  const planJob = () =>
+  const planJob = () => {
+    if (!isOutsource && planBlocked) {
+      say('error', `${opName(planBlocked.opId)} is busy at this time (${clashText(planBlocked.list)}). Choose another operator.`);
+      return Promise.resolve();
+    }
+    return planJobNow();
+  };
+  const planJobNow = () =>
     run(async () => {
       const base = { workOrderId: selWo.id, part: selWo.part, partName: selWo.name };
       if (isOutsource) {
@@ -695,6 +863,7 @@ const ProductionScheduling = () => {
         }
       }
       setJob({ woId: '', setup: '', qty: 1, machineId: '', operatorId: '', vendor: '', dueDate: '' });
+      setAsmId('');
       setSetupRows([]);
       setSetups([]);
       setPlanOpen(false);
@@ -989,14 +1158,8 @@ const ProductionScheduling = () => {
   const maxRun = Math.max(1, ...shiftReport.map((s) => s.run));
 
   /* =============================== render ============================ */
-  if (loading) {
-    return (
-      <div className="p-8 flex items-center gap-2 text-sm text-slate-500">
-        <RefreshCw size={16} className="animate-spin text-indigo-500" /> Loading production schedule…
-      </div>
-    );
-  }
-  if (loadError && !machines.length && !shifts.length) {
+  // The page layout always shows at once; only the tables / lists show skeleton rows while data loads.
+  if (!loading && loadError && !machines.length && !shifts.length) {
     return (
       <div className="p-8">
         <div className="max-w-xl bg-rose-50 border border-rose-200 rounded-xl p-4 text-sm text-rose-800 space-y-3">
@@ -1023,49 +1186,81 @@ const ProductionScheduling = () => {
           </div>
         )}
       <div className="space-y-2 text-[11px] text-slate-500">
-        <label className="block"><b className="text-indigo-600">1</b> Part (from work orders)
-          <select className={`${inputCls} block w-full`} value={job.woId} onChange={(e) => pickWorkOrder(e.target.value)}>
-            <option value="">{workOrders.length ? 'Select part…' : 'No open work orders'}</option>
-            {[
-              ['NONE', 'To plan'],
-              ['PLANNED', 'Planned — not started'],
-              ['IN_PROGRESS', 'In progress'],
-              ['COMPLETED', 'Completed']
-            ].map(([key, title]) => {
-              const list = workOrders.filter((w) => (w.scheduleStatus || 'NONE') === key);
-              if (!list.length) return null;
-              return (
-                <optgroup key={key} label={`${title} (${list.length})`}>
-                  {list.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {key === 'COMPLETED' ? '✓ ' : key === 'IN_PROGRESS' ? '▶ ' : key === 'PLANNED' ? '• ' : ''}
-                      {w.part}{w.name ? ` — ${w.name}` : ''} • {w.woNumber} • Qty {w.qty}
-                      {w.jobs ? ` • ${w.doneJobs}/${w.jobs} jobs done` : ''}
-                    </option>
-                  ))}
-                </optgroup>
-              );
+        <label className="block"><b className="text-indigo-600">1</b> Assembly / main part (from work orders)
+          <SearchSelect
+            value={asmId}
+            onChange={pickAssembly}
+            placeholder={loading ? 'Loading…' : asmList.length ? 'Select assembly… (type to search)' : 'No open work orders'}
+            options={asmList.map((w) => {
+              const n = partsOf(w.id).length;
+              return { value: w.id, label: `${w.part}${w.name ? ` — ${w.name}` : ''} • ${w.woNumber} • Qty ${w.qty}${n ? ` • ${n} part${n > 1 ? 's' : ''}` : ''}` };
             })}
-          </select>
-          {selWo && (
-            <span className={`block mt-1 text-[10px] ${selWo.scheduleStatus === 'COMPLETED' ? 'text-emerald-600' : selWo.scheduleStatus === 'IN_PROGRESS' ? 'text-blue-600' : selWo.scheduleStatus === 'PLANNED' ? 'text-slate-600' : 'text-amber-600'}`}>
-              {selWo.scheduleStatus === 'COMPLETED' && `✓ Completed — all ${selWo.jobs} planned jobs are done. Plan again only for extra or rework pieces.`}
-              {selWo.scheduleStatus === 'IN_PROGRESS' && `▶ In progress — ${selWo.doneJobs} of ${selWo.jobs} jobs done, ${selWo.activeJobs} running / on hold.`}
-              {selWo.scheduleStatus === 'PLANNED' && `• Planned — ${selWo.jobs} job${selWo.jobs > 1 ? 's' : ''} waiting to start. Add another operation or the remaining quantity.`}
-              {(selWo.scheduleStatus || 'NONE') === 'NONE' && 'Not planned yet.'}
-            </span>
-          )}
+          />
         </label>
+        {selAsm && asmParts.length > 0 && (
+        <label className="block"><b className="text-indigo-600">↳</b> Part of this assembly ({asmParts.length})
+          <SearchSelect
+            value={job.woId}
+            onChange={pickWorkOrder}
+            placeholder="Select part… (type to search)"
+            options={[
+              { value: selAsm.id, group: 'Assembly', label: `The assembly itself — ${selAsm.part} • ${selAsm.woNumber} • Qty ${selAsm.qty}` },
+              ...[
+                ['NONE', 'To plan'],
+                ['PLANNED', 'Planned — not started'],
+                ['IN_PROGRESS', 'In progress'],
+                ['COMPLETED', 'Completed']
+              ].flatMap(([key, title]) => {
+                const list = asmParts.filter((w) => (w.scheduleStatus || 'NONE') === key);
+                return list.map((w) => ({
+                  value: w.id,
+                  group: `${title} (${list.length})`,
+                  label: `${key === 'COMPLETED' ? '✓ ' : key === 'IN_PROGRESS' ? '▶ ' : key === 'PLANNED' ? '• ' : ''}${w.part}${w.name ? ` — ${w.name}` : ''} • ${w.woNumber} • Qty ${w.qty}${w.jobs ? ` • ${w.doneJobs}/${w.jobs} jobs done` : ''}`
+                }));
+              })
+            ]}
+          />
+        </label>
+        )}
+        {selWo && (
+          <span className={`block -mt-1 text-[10px] ${selWo.scheduleStatus === 'COMPLETED' ? 'text-emerald-600' : selWo.scheduleStatus === 'IN_PROGRESS' ? 'text-blue-600' : selWo.scheduleStatus === 'PLANNED' ? 'text-slate-600' : 'text-amber-600'}`}>
+            <b>{selWo.part}</b>{selAsm && selAsm.id !== selWo.id ? ` (part of ${selAsm.part})` : ''}:{' '}
+            {selWo.scheduleStatus === 'COMPLETED' && `✓ all ${selWo.jobs} planned jobs are done. Plan again only for extra or rework pieces.`}
+            {selWo.scheduleStatus === 'IN_PROGRESS' && `▶ ${selWo.doneJobs} of ${selWo.jobs} jobs done, ${selWo.activeJobs} running / on hold.`}
+            {selWo.scheduleStatus === 'PLANNED' && `• ${selWo.jobs} job${selWo.jobs > 1 ? 's' : ''} planned, waiting to start.`}
+            {(selWo.scheduleStatus || 'NONE') === 'NONE' && 'Not planned yet.'}
+            {setups.length > 0 && (() => {
+              // Operation by operation: what is already planned and what is still left to plan
+              const isFull = (s) => (s.plannedQty || 0) >= selWo.qty;
+              const planned = setups.filter(isFull);
+              const left = setups.filter((s) => !isFull(s));
+              return (
+                <span className="block mt-0.5 text-slate-600">
+                  {planned.length > 0 && <span className="block text-emerald-600">✓ Planned ({planned.length}): {planned.map((s) => s.name).join(', ')}</span>}
+                  {left.length > 0
+                    ? <span className="block text-amber-700">○ Still to plan ({left.length}): {left.map((s) => s.name).join(', ')} — pick the next one in <b>2 Setup / operation</b>.</span>
+                    : <span className="block text-emerald-600">All {setups.length} operations are fully planned.</span>}
+                </span>
+              );
+            })()}
+          </span>
+        )}
         <label className="block"><b className="text-indigo-600">2</b> Setup / operation
-          <select className={`${inputCls} block w-full`} disabled={!setups.length} value={job.setup} onChange={(e) => pickOperation(e.target.value)}>
-            <option value="">{job.woId && !setups.length ? (setupsError ? `Could not load operations: ${setupsError}` : 'No operations found for this work order') : 'Select setup…'}</option>
-            {setups.map((s) => {
-              const planned = s.plannedQty || 0;
-              const woQty = selWo ? selWo.qty : 0;
-              const status = !planned ? '' : planned >= woQty ? ' • fully planned' : ` • ${planned} of ${woQty} planned`;
-              return <option key={s.name} value={s.name}>{s.name} ({s.outsource ? 'Outsource' : s.type === 'Other' ? 'In-house' : s.type}){status}</option>;
-            })}
-          </select>
+          <SearchSelect
+            disabled={!setups.length}
+            value={job.setup}
+            onChange={pickOperation}
+            placeholder={job.woId && !setups.length ? (setupsError ? `Could not load operations: ${setupsError}` : 'No operations found for this work order') : 'Select setup…'}
+            options={[...setups]
+              .map((s) => {
+                const planned = s.plannedQty || 0;
+                const woQty = selWo ? selWo.qty : 0;
+                const full = planned >= woQty && planned > 0;
+                const status = !planned ? ' • not planned yet' : full ? ' • fully planned ✓' : ` • ${planned} of ${woQty} planned`;
+                return { full, value: s.name, group: full ? 'Already planned' : 'Still to plan', label: `${s.name} (${s.outsource ? 'Outsource' : s.type === 'Other' ? 'In-house' : s.type})${status}` };
+              })
+              .sort((a, b) => Number(a.full) - Number(b.full))}
+          />
         </label>
         <div className="grid grid-cols-2 gap-2">
           <label className="block"><b className="text-indigo-600">3</b> Quantity
@@ -1094,10 +1289,24 @@ const ProductionScheduling = () => {
             </label>
           ) : (
             <label className="block"><b className="text-indigo-600">5</b> Operator
-              <select className={`${inputCls} block w-full`} disabled={!selSetup} value={jobOperatorId ?? ''} onChange={(e) => setJob({ ...job, operatorId: e.target.value })}>
-                <option value="">Unassigned</option>
-                {operators.map((o) => <option key={o.id} value={o.id}>{operatorOptionLabel(o, newJobWindow[0], newJobWindow[1])}</option>)}
-              </select>
+              <SearchSelect
+                disabled={!selSetup}
+                value={jobOperatorId ?? ''}
+                onChange={(v) => setJob({ ...job, operatorId: v })}
+                placeholder="Unassigned"
+                options={[
+                  { value: '', label: 'Unassigned' },
+                  ...operators.map((o) => {
+                    const busy = operatorClash(o.id, newJobWindow[0], newJobWindow[1], planExclude).length > 0;
+                    return { value: o.id, disabled: busy, label: `${operatorOptionLabel(o, newJobWindow[0], newJobWindow[1], planExclude)}${busy ? ' — not available at this time' : ''}` };
+                  })
+                ]}
+              />
+              {planBlocked && (
+                <span className="block mt-1 text-[10px] text-rose-600 font-medium">
+                  ⛔ {opName(planBlocked.opId)} is busy at this time ({clashText(planBlocked.list)}). Choose another operator, or change the machine / start time.
+                </span>
+              )}
               {jobOperatorId != null && (() => {
                 const ld = operatorLoad(jobOperatorId);
                 if (!ld.jobs.length) return <span className="block mt-1 text-[10px] text-emerald-600">{opName(jobOperatorId)} is free — no other jobs.</span>;
@@ -1118,10 +1327,13 @@ const ProductionScheduling = () => {
           </label>
         ) : (
           <label className="block"><b className="text-indigo-600">4</b> Machine
-            <select className={`${inputCls} block w-full`} disabled={!candidates.length} value={jobMachineId} onChange={(e) => setJob({ ...job, machineId: e.target.value, operatorId: '' })}>
-              {!candidates.length && <option value="">—</option>}
-              {candidates.map((m) => <option key={m.id} value={m.id}>{m.name} • free {stamp(machineFreeAt(m.id))}{m.id === bestId ? ' ★' : ''}</option>)}
-            </select>
+            <SearchSelect
+              disabled={!candidates.length}
+              value={jobMachineId}
+              onChange={(v) => setJob({ ...job, machineId: v, operatorId: '' })}
+              placeholder="—"
+              options={candidates.map((m) => ({ value: m.id, label: `${m.name} • free ${stamp(machineFreeAt(m.id))}${m.id === bestId ? ' ★' : ''}` }))}
+            />
           </label>
         )}
         {selSetup && isOutsource && (
@@ -1208,7 +1420,7 @@ const ProductionScheduling = () => {
             ))}
           </div>
         )}
-        <button className={`${btnPrimary} w-full`} disabled={!selSetup || !qtyN || (!isOutsource && (!jobMachineId || rowsEff.some((r) => !r.qty)))} onClick={planJob}>
+        <button className={`${btnPrimary} w-full`} disabled={!selSetup || !qtyN || (!isOutsource && (!jobMachineId || rowsEff.some((r) => !r.qty) || !!planBlocked))} onClick={planJob}>
           <Plus size={14} /> {isOutsource ? 'Send to vendor' : urgentCtx ? 'Add urgent job' : rowsEff.length > 1 ? `Add ${rowsEff.length} setups to schedule` : 'Add to schedule'}
         </button>
       </div>
@@ -1229,7 +1441,7 @@ const ProductionScheduling = () => {
         </div>
       </div>
 
-      {!machines.length && (
+      {!loading && !machines.length && (
         <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-lg px-4 py-3">No active workstations found. Add machines in <b>Workstations</b> first, then they appear here.</div>
       )}
 
@@ -1271,9 +1483,7 @@ const ProductionScheduling = () => {
             <div className="space-y-2 text-[11px] text-slate-500">
               <div className="grid grid-cols-2 gap-2">
                 <label>Machine
-                  <select className={`${inputCls} block w-full`} value={dt.machineId || machines[0]?.id || ''} onChange={(e) => setDt({ ...dt, machineId: e.target.value })}>
-                    {machines.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-                  </select>
+                  <SearchSelect value={dt.machineId || machines[0]?.id || ''} onChange={(v) => setDt({ ...dt, machineId: v })} options={machines.map((m) => ({ value: m.id, label: m.name }))} placeholder="Select machine…" />
                 </label>
                 <label>Date<input type="date" min={baseDate} className={`${inputCls} block w-full`} value={dt.date} onChange={(e) => setDt({ ...dt, date: e.target.value })} /></label>
                 <label>From<input type="time" className={`${inputCls} block w-full`} value={dt.start} onChange={(e) => setDt({ ...dt, start: e.target.value })} /></label>
@@ -1283,9 +1493,7 @@ const ProductionScheduling = () => {
                 <button onClick={() => setDt({ ...dt, planned: true })} className={`flex-1 h-8 rounded-md border text-[11px] ${dt.planned ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium' : 'border-slate-200'}`}>Scheduled</button>
                 <button onClick={() => setDt({ ...dt, planned: false })} className={`flex-1 h-8 rounded-md border text-[11px] ${!dt.planned ? 'bg-rose-50 border-rose-300 text-rose-800 font-medium' : 'border-slate-200'}`}>Breakdown</button>
               </div>
-              <select className={`${inputCls} block w-full`} value={dt.reason} onChange={(e) => setDt({ ...dt, reason: e.target.value })}>
-                {DOWNTIME_REASONS.map((r) => <option key={r}>{r}</option>)}
-              </select>
+              <SearchSelect value={dt.reason} onChange={(v) => setDt({ ...dt, reason: v })} options={DOWNTIME_REASONS.map((r) => ({ value: r, label: r }))} placeholder="Reason…" />
               <button className={`${btnPrimary} w-full bg-rose-600 hover:bg-rose-700`} disabled={!machines.length} onClick={addDowntime}><Plus size={14} /> Save downtime</button>
               <p className="text-[10px] text-slate-400">Scheduled downtime blocks the plan. A breakdown blocks the actual lane and moves later jobs.</p>
             </div>
@@ -1320,13 +1528,18 @@ const ProductionScheduling = () => {
               {/* time axis - same grid as the rows below */}
               <div className="grid" style={GANTT_COLS}>
                 <div className="flex items-end pb-1 pr-3">
-                  <select className="h-7 w-full px-2 text-[11px] border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-indigo-200" value={machineFilter} onChange={(e) => setMachineFilter(e.target.value)}>
-                    <option value="ALL">All machines ({machines.length})</option>
-                    {machines.map((m) => {
-                      const n = dayRows.filter((r) => r.machineId === m.id).length;
-                      return <option key={m.id} value={m.id}>{m.name}{n ? ` • ${n} job${n > 1 ? 's' : ''}` : ''}</option>;
-                    })}
-                  </select>
+                  <SearchSelect
+                    small
+                    value={machineFilter}
+                    onChange={setMachineFilter}
+                    options={[
+                      { value: 'ALL', label: `All machines (${machines.length})` },
+                      ...machines.map((m) => {
+                        const n = dayRows.filter((r) => r.machineId === m.id).length;
+                        return { value: m.id, label: `${m.name}${n ? ` • ${n} job${n > 1 ? 's' : ''}` : ''}` };
+                      })
+                    ]}
+                  />
                 </div>
                 <div className="relative h-9">
                   {selShift && <div className="absolute top-0 left-0 right-0 h-4 text-[10px] font-medium text-indigo-700 bg-indigo-50 pl-1 rounded-sm">{selShift.name} • {selShift.start}–{selShift.end}</div>}
@@ -1335,7 +1548,13 @@ const ProductionScheduling = () => {
                   ))}
                 </div>
               </div>
-              {!shownMachines.length && (
+              {loading && Array.from({ length: 5 }, (_, i) => (
+                <div key={`sk${i}`} className="mt-3 border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="flex items-center justify-between bg-slate-50 px-3 py-1.5 border-b border-slate-200"><Skel className="h-3 w-40" /><Skel className="h-4 w-24" /></div>
+                  <div className="grid" style={GANTT_COLS}><div className="px-3 py-2"><Skel className="h-3 w-28" /></div><div className="py-2 pr-2"><Skel className="h-4 w-2/3" /></div></div>
+                </div>
+              ))}
+              {!loading && !shownMachines.length && (
                 <div className="mt-3 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg px-4 py-6 text-center">No machines found. Add machines in <b>Workstations</b> first.</div>
               )}
               {[...shownMachines].sort((a, b) => (dayRows.some((r) => r.machineId === b.id) ? 1 : 0) - (dayRows.some((r) => r.machineId === a.id) ? 1 : 0)).map((m) => (
@@ -1418,7 +1637,12 @@ const ProductionScheduling = () => {
               </tr>
             </thead>
             <tbody>
-              {shownMachines.map((m) => {
+              {loading && Array.from({ length: 6 }, (_, i) => (
+                <tr key={`sk${i}`} className="border-b border-slate-100">
+                  {[40, 24, 8, 16, 28, 28, 14, 14, 6].map((w, c) => <td key={c} className="py-3 pr-3"><Skel className="h-3" style={{ width: `${w * 2}%`, maxWidth: '100%' }} /></td>)}
+                </tr>
+              ))}
+              {!loading && shownMachines.map((m) => {
                 const mine = dayRows.filter((r) => r.machineId === m.id);
                 const dts = downtimes.filter((d) => d.machineId === m.id && absOf(baseDate, d.endAt) > winS && absOf(baseDate, d.startAt) < winE);
                 return (
@@ -1471,6 +1695,12 @@ const ProductionScheduling = () => {
               </tr>
             </thead>
             <tbody>
+              {loading && Array.from({ length: 8 }, (_, i) => (
+                <tr key={`sk${i}`}>
+                  <td className="py-1 pr-2"><Skel className="h-3 w-24" /></td>
+                  {Array.from({ length: 7 }, (_, c) => <td key={c} className="py-1"><Skel className="h-7" /></td>)}
+                </tr>
+              ))}
               {machines.map((m) => (
                 <tr key={m.id}>
                   <td className="py-1 pr-2 font-medium text-slate-700">{m.name}<div className="text-[10px] font-normal text-slate-400">{m.type}</div></td>
@@ -1535,10 +1765,7 @@ const ProductionScheduling = () => {
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
                       {machines.map((m) => (
                         <label key={m.id} className="text-[11px] text-slate-500">{m.name} operator
-                          <select className={`${inputCls} block w-full`} value={s.operators?.[m.id] ?? ''} onChange={(e) => run(() => api(`/shifts/${s.id}/operators`, { method: 'PUT', body: { machineId: m.id, userId: e.target.value ? Number(e.target.value) : null } }))}>
-                            <option value="">Unassigned</option>
-                            {operators.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
-                          </select>
+                          <SearchSelect value={s.operators?.[m.id] ?? ''} onChange={(v) => run(() => api(`/shifts/${s.id}/operators`, { method: 'PUT', body: { machineId: m.id, userId: v ? Number(v) : null } }))} options={[{ value: '', label: 'Unassigned' }, ...operators.map((o) => ({ value: o.id, label: o.name }))]} placeholder="Unassigned" />
                         </label>
                       ))}
                     </div>
@@ -1741,15 +1968,28 @@ const ProductionScheduling = () => {
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <label className="text-[11px] text-slate-500">Operator
-                    <select className={`${inputCls} block w-full`} value={sel.operatorId ?? ''} onChange={(e) => patchJob(sel.id, { operatorId: e.target.value ? Number(e.target.value) : null })}>
-                      <option value="">{opName(defaultOperatorId(sel.machineId, sel.p.start)) ? `Shift default (${opName(defaultOperatorId(sel.machineId, sel.p.start))})` : 'Unassigned'}</option>
-                      {operators.map((o) => <option key={o.id} value={o.id}>{operatorOptionLabel(o, sel.a.start, sel.a.end, [sel.id])}</option>)}
-                    </select>
+                    <SearchSelect
+                      value={sel.operatorId ?? ''}
+                      onChange={(v) => {
+                        const clash = v ? operatorClash(Number(v), sel.a.start, sel.a.end, [sel.id]) : [];
+                        if (clash.length) {
+                          say('error', `${opName(Number(v))} is busy at this time (${clashText(clash)}). Choose another operator.`);
+                          return;
+                        }
+                        patchJob(sel.id, { operatorId: v ? Number(v) : null });
+                      }}
+                      placeholder="Unassigned"
+                      options={[
+                        { value: '', label: opName(defaultOperatorId(sel.machineId, sel.p.start)) ? `Shift default (${opName(defaultOperatorId(sel.machineId, sel.p.start))})` : 'Unassigned' },
+                        ...operators.map((o) => {
+                          const busy = operatorClash(o.id, sel.a.start, sel.a.end, [sel.id]).length > 0;
+                          return { value: o.id, disabled: busy, label: `${operatorOptionLabel(o, sel.a.start, sel.a.end, [sel.id])}${busy ? ' — not available at this time' : ''}` };
+                        })
+                      ]}
+                    />
                   </label>
                   <label className="text-[11px] text-slate-500">Machine
-                    <select className={`${inputCls} block w-full`} value={sel.machineId} onChange={(e) => patchJob(sel.id, { machineId: Number(e.target.value) })}>
-                      {machines.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-                    </select>
+                    <SearchSelect value={sel.machineId} onChange={(v) => patchJob(sel.id, { machineId: Number(v) })} options={machines.map((m) => ({ value: m.id, label: m.name }))} placeholder="Select machine…" />
                   </label>
                 </div>
                 <div className="flex justify-between">

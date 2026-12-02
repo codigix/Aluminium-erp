@@ -138,7 +138,7 @@ const getBoard = async () => {
 const listWorkOrders = async (search = '') => {
   const like = `%${String(search).trim()}%`;
   const [rows] = await pool.query(
-    `SELECT id, wo_number, item_code, item_name, quantity, status
+    `SELECT id, wo_number, item_code, item_name, quantity, status, parent_wo_id, source_type
      FROM work_orders
      WHERE status NOT IN ('COMPLETED', 'CANCELLED')
        AND item_code IS NOT NULL AND item_code <> ''
@@ -174,7 +174,9 @@ const listWorkOrders = async (search = '') => {
     part: r.item_code,
     name: r.item_name || '',
     qty: Number(r.quantity),
-    status: r.status
+    status: r.status,
+    parentWoId: r.parent_wo_id || null, // sub-assemblies / parts point to their assembly's work order
+    sourceType: r.source_type || ''
   }));
 };
 
@@ -292,6 +294,19 @@ const getWorkOrderSetups = async (workOrderId) => {
       })
       .reduce((sum, s) => sum + Number(s.qty || 0), 0);
 
+  // Workstations of each operation as set in Operation Master (operations + operation_workstations), matched by name
+  const [masterRows] = await pool.query(
+    `SELECT o.operation_name, ow.workstation_id
+     FROM operations o
+     JOIN operation_workstations ow ON ow.operation_id = o.id
+     WHERE COALESCE(o.is_active, 1) = 1
+     ORDER BY o.id, ow.workstation_id`
+  );
+  const masterWs = (name) => {
+    const n = String(name || '').trim().toLowerCase();
+    return [...new Set(masterRows.filter((r) => String(r.operation_name || '').trim().toLowerCase() === n).map((r) => Number(r.workstation_id)))];
+  };
+
   const seen = new Set();
   return raw
     .filter((o) => {
@@ -301,7 +316,9 @@ const getWorkOrderSetups = async (workOrderId) => {
       return true;
     })
     .map((o) => {
+      const ownIds = masterWs(o.name).filter((id) => machines.some((m) => m.id === id));
       const named =
+        (ownIds.length ? machines.find((m) => m.id === ownIds[0]) : null) ||
         machines.find((m) => m.id === o.workstationId) ||
         machines.find((m) => String(m.workstation_name).toLowerCase() === String(o.workstationText || '').toLowerCase()) ||
         machines.find((m) => String(m.workstation_code || '').toLowerCase() === String(o.workstationText || '').toLowerCase());
@@ -309,6 +326,7 @@ const getWorkOrderSetups = async (workOrderId) => {
       return {
         name: String(o.name).trim(),
         workstationId: named ? named.id : null,
+        workstationIds: ownIds, // machines of this operation in Operation Master (empty = not configured)
         workstationName: named ? named.workstation_name : o.workstationText || '',
         type: outsource ? 'OUTSOURCE' : named ? named.workstation_type : 'Other',
         setupMin: o.setupMin,
