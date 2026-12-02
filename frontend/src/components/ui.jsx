@@ -811,7 +811,8 @@ export const DataTable = ({
   customFilter,
   rowClassName,
   hideSearch = false,
-  selectionColor = 'rose'
+  selectionColor = 'rose',
+  fitContainer = false // true: no inner scrollbars / sticky header, cells wrap to fit the page width
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [sortConfig, setSortConfig] = useState(null);
@@ -937,7 +938,7 @@ export const DataTable = ({
   return (
     <div className={`flex flex-col h-full ${className}`}>
       {!hideHeader && (
-        <div className="flex flex-wrap my-3 gap-4 items-center justify-between">
+        <div className={`flex flex-wrap my-3 items-center ${fitContainer ? 'gap-x-4 gap-y-3 justify-start' : 'gap-4 justify-between'}`}>
           <div className="flex items-center gap-2">
             <span className="text-sm text-slate-500">Show</span>
             <select
@@ -955,8 +956,9 @@ export const DataTable = ({
             <span className="text-sm text-slate-500">entries</span>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className={fitContainer ? 'contents' : 'flex items-center gap-3'}>
             {filterComponent}
+            {fitContainer && <div className="basis-full h-0" aria-hidden="true" />}
             {!hideSearch && (
               <div className="relative group min-w-[200px] md:min-w-[250px]">
                 <input
@@ -977,9 +979,9 @@ export const DataTable = ({
         </div>
       )}
 
-      <div className="overflow-x-auto custom-scrollbar bg-white relative max-h-[90vh]">
+      <div className={fitContainer ? 'bg-white relative w-full' : 'overflow-x-auto custom-scrollbar bg-white relative max-h-[90vh]'}>
         <table className="display dataTable stripe hover w-full text-left bg-white text-sm border-collapse">
-          <thead className="sticky top-0 z-20 bg-white border-b border-slate-200 shadow-[0_2px_4px_rgba(0,0,0,0.02)]">
+          <thead className={fitContainer ? 'bg-white border-b border-slate-200' : 'sticky top-0 z-20 bg-white border-b border-slate-200 shadow-[0_2px_4px_rgba(0,0,0,0.02)]'}>
             <tr>
               {selectable && (
                 <th className="p-4 border-b border-slate-200 w-10">
@@ -1119,7 +1121,7 @@ export const DataTable = ({
                         </td>
                       )}
                       {columns.map((col, colIdx) => (
-                        <td key={colIdx} style={{ width: col.width, minWidth: col.width }} className={`p-2 whitespace-nowrap text-xs text-slate-600 group-hover:text-slate-900 transition-colors align-middle ${col.className || ''}`}>
+                        <td key={colIdx} style={{ width: col.width, minWidth: col.width }} className={`p-2 ${fitContainer ? 'whitespace-normal break-words' : 'whitespace-nowrap'} text-xs text-slate-600 group-hover:text-slate-900 transition-colors align-middle ${col.className || ''}`}>
                           {col.render ? col.render(row[col.key], row, (currentPage - 1) * pageSize + rowIdx) : (row[col.key] || '—')}
                         </td>
                       ))}

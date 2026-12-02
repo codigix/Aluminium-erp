@@ -126,6 +126,47 @@ const resolveDimensionItemCode = async (connection, item) => {
   return item.item_code;
 };
 
+// Stock that QC accepted WITH TOLERANCE (or GRN deviation override) for a PO raised from this Material Request.
+// Its size can differ slightly from the requested size (e.g. requested LNT:22, accepted LNT:23), so the exact-size
+// lookup misses it. Used only as a fallback when the exact lookup finds nothing, and only for this MR's own PO.
+const findToleranceStockForMr = async (connection, mrId, item, candidateCodes = []) => {
+  if (!mrId) return [];
+  const names = [item.item_name, item.material_name, item.item_code]
+    .filter(Boolean).map(s => String(s).toLowerCase().trim());
+  const codes = candidateCodes.filter(Boolean);
+  if (codes.length === 0 && names.length === 0) return [];
+  try {
+    const [rows] = await connection.query(`
+      SELECT sb.id, sb.item_code, sb.warehouse AS warehouse_name, sb.warehouse,
+             sb.current_balance AS current_stock, sb.current_balance,
+             COALESCE(sb.current_weight, 0) AS current_weight,
+             sb.length, sb.width, sb.thickness, sb.diameter, sb.outer_diameter, sb.shape_type, sb.weight_per_unit,
+             MAX(COALESCE(NULLIF(qci.tolerance_reason, ''), NULLIF(gi.deviation_reason, ''))) AS tolerance_reason,
+             MAX(qci.qc_decision) AS qc_decision
+      FROM purchase_orders po
+      JOIN purchase_order_items poi ON poi.purchase_order_id = po.id
+      JOIN grn_items gi ON gi.po_item_id = poi.id
+      JOIN stock_ledger sl ON sl.grn_item_id = gi.id AND sl.transaction_type = 'IN'
+      LEFT JOIN qc_inspection_items qci ON qci.grn_item_id = gi.id AND qci.qc_inspection_id = sl.qc_id
+      JOIN stock_balance sb ON sb.item_code = sl.item_code
+        AND ABS(COALESCE(sb.length, 0) - COALESCE(sl.length, 0)) < 0.0001
+        AND ABS(COALESCE(sb.width, 0) - COALESCE(sl.width, 0)) < 0.0001
+        AND ABS(COALESCE(sb.thickness, 0) - COALESCE(sl.thickness, 0)) < 0.0001
+        AND ABS(COALESCE(sb.diameter, 0) - COALESCE(sl.diameter, 0)) < 0.0001
+        AND ABS(COALESCE(sb.outer_diameter, 0) - COALESCE(sl.outer_diameter, 0)) < 0.0001
+      WHERE (po.mr_id = ? OR po.id = (SELECT linked_po_id FROM material_requests WHERE id = ?))
+        AND (qci.qc_decision = 'TOLERANCE' OR gi.deviation_override = 1)
+        AND sb.current_balance > 0
+        AND (${codes.length ? 'sb.item_code IN (?)' : '1=0'}${names.length ? ' OR LOWER(TRIM(sb.material_name)) IN (?)' : ''})
+      GROUP BY sb.id
+    `, [mrId, mrId, ...(codes.length ? [codes] : []), ...(names.length ? [names] : [])]);
+    return rows;
+  } catch (e) {
+    console.error('[MR] tolerance stock lookup failed:', e.message);
+    return [];
+  }
+};
+
 const calculateItemStockAndAvailability = async (connection, item, mrStatus = '') => {
   const resolvedItemCode = await resolveDimensionItemCode(connection, item);
 
@@ -227,6 +268,22 @@ const calculateItemStockAndAvailability = async (connection, item, mrStatus = ''
     }
   }
 
+  // 3. Nothing at the exact size: stock QC accepted with tolerance for this MR's own PO counts as available
+  let toleranceStock = null;
+  if (stockRows.length === 0) {
+    const tolRows = await findToleranceStockForMr(connection, item.mr_id, item, candidateCodes);
+    if (tolRows.length > 0) {
+      stockRows = tolRows;
+      toleranceStock = {
+        reason: tolRows.map(r => r.tolerance_reason).find(Boolean) || null,
+        received: {
+          length: tolRows[0].length, width: tolRows[0].width, thickness: tolRows[0].thickness,
+          diameter: tolRows[0].diameter, outer_diameter: tolRows[0].outer_diameter, shape_type: tolRows[0].shape_type
+        }
+      };
+    }
+  }
+
   const totalStock = Math.round(stockRows.reduce((sum, row) => sum + parseFloat(row.current_stock || 0), 0) * 1000) / 1000;
   const totalWeight = Math.round(stockRows.reduce((sum, row) => sum + parseFloat(row.current_weight || 0), 0) * 1000) / 1000;
 
@@ -266,7 +323,8 @@ const calculateItemStockAndAvailability = async (connection, item, mrStatus = ''
       remainingWeight: 0,
       targetQty,
       available: isAvailable,
-      stocks: stockRows
+      stocks: stockRows,
+      toleranceStock
     };
   }
 
@@ -322,7 +380,8 @@ const calculateItemStockAndAvailability = async (connection, item, mrStatus = ''
     remainingWeight,
     targetQty,
     available: isAvailable,
-    stocks: stockRows
+    stocks: stockRows,
+    toleranceStock
   };
 };
 
@@ -716,7 +775,20 @@ const materialRequestController = {
           for (const item of mrItems) {
             const availInfo = calculateItemStockAndAvailabilityInMemory(sbRows, item, mr.status);
             if (!availInfo.available) {
-              mrAvailability = 'unavailable';
+              // Same rule as the MR detail view: stock QC accepted with tolerance for this MR's own PO counts as available
+              let coveredByTolerance = false;
+              if (mr.linked_po_id || mr.status === 'PO_CREATED' || mr.status === 'PO Created') {
+                const tolRows = await findToleranceStockForMr(pool, mr.id, item, [availInfo.resolvedItemCode, item.item_code]);
+                if (tolRows.length > 0) {
+                  const tolQty = tolRows.reduce((s, r) => s + parseFloat(r.current_stock || 0), 0);
+                  const tolWt = tolRows.reduce((s, r) => s + parseFloat(r.current_weight || 0), 0);
+                  const st = String(mr.status || '').toUpperCase().trim().replace(/ /g, '_');
+                  coveredByTolerance = (st === 'FULFILLED' || st === 'COMPLETED')
+                    ? (tolQty > 0 || tolWt > 0)
+                    : ((tolQty + 0.001) >= availInfo.remainingQty && (tolWt + 0.001) >= availInfo.remainingWeight);
+                }
+              }
+              if (!coveredByTolerance) mrAvailability = 'unavailable';
             }
           }
 
@@ -904,6 +976,7 @@ const materialRequestController = {
         item.allocated_weight = availInfo.releasedWeight;
         item.remaining_qty = availInfo.remainingQty;
         item.remaining_weight = availInfo.remainingWeight;
+        item.tolerance_stock = availInfo.toleranceStock || null; // QC "Accept with Tolerance" stock counted as available (reason + received size)
 
         const suggestedWh = availInfo.stocks.length > 0
           ? availInfo.stocks.reduce((prev, current) => (parseFloat(prev.current_stock) > parseFloat(current.current_stock)) ? prev : current)
@@ -1040,6 +1113,11 @@ const materialRequestController = {
               if (stockRows.length === 0 && item.item_code && item.item_code !== resolvedItemCode) {
                 let { q: _sq2, p: _sp2 } = _buildStockQuery(item.item_code);
                 [stockRows] = await connection.query(_sq2, _sp2);
+              }
+
+              // Nothing at the exact size: use stock QC accepted with tolerance for this MR's own PO
+              if (stockRows.length === 0) {
+                stockRows = await findToleranceStockForMr(connection, mr.id, item, [resolvedItemCode, item.item_code]);
               }
 
               let amountToDeduct = remainingQty;
@@ -1219,6 +1297,11 @@ const materialRequestController = {
               stockRows = rowsByCode;
               break;
             }
+          }
+
+          // Nothing at the exact size: use stock QC accepted with tolerance for this MR's own PO
+          if (stockRows.length === 0) {
+            stockRows = await findToleranceStockForMr(connection, mr.id, item, candidateCodes);
           }
 
           const totalStock = stockRows.reduce((sum, row) => sum + parseFloat(row.current_balance), 0);

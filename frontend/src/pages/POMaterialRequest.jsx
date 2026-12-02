@@ -1090,6 +1090,7 @@ const POMaterialRequest = () => {
           selectedRows={selectedMrIds}
           onSelectionChange={(newSelection) => setSelectedMrIds(newSelection)}
           rowId="id"
+          fitContainer
           searchPlaceholder="Search by ID, drawing, description, project, requester..."
           emptyMessage="No material requests found"
           customFilter={(row, searchLower) => {
@@ -1101,7 +1102,7 @@ const POMaterialRequest = () => {
             return matchesId || matchesRequester || matchesDrawing || matchesFinishedGood || matchesProject;
           }}
           filterComponent={
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <div className="flex items-center gap-1.5">
                 <span className="text-xs font-semibold text-slate-600">Status:</span>
                 <select
@@ -1878,6 +1879,13 @@ const POMaterialRequest = () => {
                                         </span>
                                       );
                                     })()}
+                                    {item.tolerance_stock && (
+                                      <div className="mt-1 max-w-[190px] px-2 py-1 rounded border border-amber-200 bg-amber-50 text-[10px] leading-snug text-amber-800 text-left">
+                                        <div className="font-semibold">Accepted with tolerance</div>
+                                        <div className="font-mono">Received: {formatDimensions({ ...item, ...item.tolerance_stock.received }) || '—'}</div>
+                                        {item.tolerance_stock.reason && <div>Reason: {item.tolerance_stock.reason}</div>}
+                                      </div>
+                                    )}
                                   </div>
                                 </td>
                                 <td className="px-6 py-5 text-center">
