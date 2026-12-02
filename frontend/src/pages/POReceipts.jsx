@@ -594,9 +594,12 @@ const POReceipts = () => {
 
   // ── Receiving Size (record only) — rcv_* fields on the line; not set = same as the ordered size ──
   const RCV_FIELDS = ['length', 'width', 'thickness', 'diameter', 'outer_diameter'];
+  // Same 1-decimal rounding as the size text above the editor (e.g. 15.99 -> 16), so the boxes match what is shown
+  const roundDim = (v) => (v === null || v === undefined || v === '' || isNaN(parseFloat(v))) ? v : parseFloat(parseFloat(v).toFixed(1));
   const receivedSizeItem = (item) => {
     const out = { ...item };
     if (item.received_size_edited) RCV_FIELDS.forEach(f => { out[f] = item[`rcv_${f}`]; });
+    else RCV_FIELDS.forEach(f => { out[f] = roundDim(item[f]); });
     return out;
   };
   const updateLine = (idx, fn) => setFormData(prev => {
@@ -612,7 +615,7 @@ const POReceipts = () => {
     return recalcReceivingLine({ ...it, received_size_edited: false });
   });
   const patchReceivedSize = (idx, field, value) => updateLine(idx, it => {
-    if (!it.received_size_edited) RCV_FIELDS.forEach(f => { it[`rcv_${f}`] = it[f]; }); // start from the ordered size
+    if (!it.received_size_edited) RCV_FIELDS.forEach(f => { it[`rcv_${f}`] = roundDim(it[f]); }); // start from the size shown (ordered size)
     it[`rcv_${field}`] = value;
     it.received_size_edited = true;
     return recalcReceivingLine(it); // Receiving Weight follows the received size
