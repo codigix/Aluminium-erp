@@ -408,7 +408,7 @@ const ProductionScheduling = () => {
     () =>
       inHouse.map((j) => {
         // Plan = the baseline saved when the job was scheduled (never moves); older jobs use the live plan
-        const p =
+        let p =
           j.baselineStart && j.baselineEnd
             ? (() => {
                 const s = absOf(baseDate, j.baselineStart);
@@ -419,11 +419,70 @@ const ProductionScheduling = () => {
               ? plan[j.id]
               : planBase[j.id];
         const a = actual[j.id];
+        // Urgent jobs are planned interruptions: the plan shown for the other jobs on that machine includes them.
+        //  - urgent jobs before the job push its plan later by their length
+        //  - an urgent job inside the job's time splits its plan: original part, urgent job, rest of the job
+        if (p && !j.isUrgent) {
+          const ug = inHouse
+            .filter((u) => u.isUrgent && u.machineId === j.machineId && actual[u.id])
+            .map((u) => actual[u.id])
+            .sort((x, y) => x.start - y.start);
+          if (ug.length) {
+            const shift = ug.filter((u) => u.start <= p.start).reduce((sum, u) => sum + (u.end - u.start), 0);
+            const s0 = p.start + shift;
+            let remaining = p.end - p.start;
+            let cur = s0;
+            const segs = [];
+            ug.filter((u) => u.start > s0 && u.start < s0 + remaining + (u.end - u.start)).forEach((u) => {
+              if (u.start <= cur || remaining <= 0) return;
+              const part = Math.min(u.start - cur, remaining);
+              segs.push({ s: cur, e: cur + part });
+              remaining -= part;
+              cur = u.end;
+            });
+            if (remaining > 0) segs.push({ s: cur, e: cur + remaining });
+            if (shift || segs.length > 1) p = { start: s0, end: segs[segs.length - 1].e, segs, dur: p.dur };
+          }
+        }
         const planned = plannedMinOf(j);
         return { ...j, planned, p, a, delay: a && p ? a.end - p.end : 0, shifted: a && p ? a.start - p.start : 0, actualDur: a ? a.dur : planned };
       }),
     [inHouse, plan, planBase, actual, baseDate]
   );
+
+  // One-time repair for jobs put on hold before the worked part was recorded (0 minutes worked):
+  // the job ran from its planned start until the urgent job started, so save that as the worked part.
+  const repairedHolds = useRef(new Set());
+  useEffect(() => {
+    const todo = inHouse.filter(
+      (h) => h.status === 'HOLD' && !(Number(h.workedMin) > 0) && h.baselineStart && !repairedHolds.current.has(h.id)
+    );
+    if (!todo.length) return;
+    todo.forEach((h) => repairedHolds.current.add(h.id));
+    (async () => {
+      let changed = false;
+      for (const h of todo) {
+        const hs = absOf(baseDate, h.baselineStart);
+        const he = h.baselineEnd ? absOf(baseDate, h.baselineEnd) : Infinity;
+        const u = inHouse
+          .filter((x) => x.isUrgent && x.fixedStart && x.machineId === h.machineId && x.id > h.id)
+          .map((x) => absOf(baseDate, x.fixedStart))
+          .filter((t) => t > hs && t < he)
+          .sort((a, b) => a - b)[0];
+        if (u == null) continue;
+        const worked = Math.round(workMinBetween(hs, u, machineIntervals(shifts, downtimes, h.machineId, 'actual', baseDate)));
+        if (worked <= 0) continue;
+        try {
+          await api(`/jobs/${h.id}`, { method: 'PUT', body: { workedMin: worked, workedFrom: h.baselineStart } });
+          changed = true;
+        } catch (e) {
+          /* leave it as it is */
+        }
+      }
+      if (changed) load();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inHouse]);
 
   const overlap = (segs, s, e) => (segs || []).reduce((sum, sg) => sum + Math.max(Math.min(sg.e, e) - Math.max(sg.s, s), 0), 0);
   const dayRows = rows.filter((r) => r.p && r.a && (overlap(r.p.segs, winS, winE) > 0 || overlap(r.a.segs, winS, winE) > 0));
@@ -1326,6 +1385,7 @@ const ProductionScheduling = () => {
                               {barsFor(r, 'plan')}
                               {barsFor(r, 'actual')}
                               {holdGap(r)}
+                              {urgents.map((u) => barsFor(u, 'plan'))}
                               {urgents.map((u) => barsFor(u, 'actual', true))}
                             </div>
                           </div>
