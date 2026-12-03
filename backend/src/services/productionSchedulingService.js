@@ -74,10 +74,15 @@ const getBoard = async () => {
             DATE_FORMAT(j.fixed_start, '%Y-%m-%d %H:%i') AS fixed_start,
             DATE_FORMAT(j.worked_from, '%Y-%m-%d %H:%i') AS worked_from,
             DATE_FORMAT(j.baseline_start, '%Y-%m-%d %H:%i') AS baseline_start,
-            DATE_FORMAT(j.baseline_end, '%Y-%m-%d %H:%i') AS baseline_end
+            DATE_FORMAT(j.baseline_end, '%Y-%m-%d %H:%i') AS baseline_end,
+            DATE_FORMAT(j.actual_start, '%Y-%m-%d %H:%i') AS actual_start,
+            DATE_FORMAT(j.actual_end, '%Y-%m-%d %H:%i') AS actual_end,
+            j.actual_operator_id
      FROM prod_schedule_jobs j
      LEFT JOIN work_orders w ON w.id = j.work_order_id
-     WHERE j.status <> 'DONE' OR j.updated_at >= DATE_SUB(NOW(), INTERVAL 2 DAY)
+     WHERE j.status <> 'DONE'
+        OR j.updated_at >= DATE_SUB(NOW(), INTERVAL 2 DAY)
+        OR j.actual_end >= DATE_SUB(NOW(), INTERVAL 30 DAY)
      ORDER BY j.workstation_id ASC, j.sort_no ASC, j.id ASC`
   );
   const jobs = jobRows.map((j) => ({
@@ -103,7 +108,10 @@ const getBoard = async () => {
     workedMin: num(j.worked_min) || 0,
     workedFrom: j.worked_from,
     baselineStart: j.baseline_start,
-    baselineEnd: j.baseline_end
+    baselineEnd: j.baseline_end,
+    actualStart: j.actual_start,
+    actualEnd: j.actual_end,
+    actualOperatorId: j.actual_operator_id
   }));
 
   const [downtimeRows] = await pool.query(
@@ -111,7 +119,7 @@ const getBoard = async () => {
             DATE_FORMAT(start_at, '%Y-%m-%d %H:%i') AS start_at,
             DATE_FORMAT(end_at, '%Y-%m-%d %H:%i') AS end_at
      FROM prod_machine_downtime
-     WHERE end_at >= DATE_SUB(NOW(), INTERVAL 1 DAY)
+     WHERE end_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
      ORDER BY start_at ASC`
   );
   const downtimes = downtimeRows.map((d) => ({
@@ -123,13 +131,34 @@ const getBoard = async () => {
     endAt: d.end_at
   }));
 
+  const downtimeReasons = await listDowntimeReasons();
+
   return {
     machines: machines.map((m) => ({ id: m.id, code: m.workstation_code, name: m.workstation_name, type: m.workstation_type })),
     operators,
     shifts,
     jobs,
-    downtimes
+    downtimes,
+    downtimeReasons
   };
+};
+
+// Downtime reasons (database list used by the "Schedule downtime" form)
+const listDowntimeReasons = async () => {
+  const [rows] = await pool.query('SELECT reason FROM prod_downtime_reasons WHERE is_active = 1 ORDER BY sort_no ASC, id ASC');
+  return rows.map((r) => r.reason);
+};
+
+const addDowntimeReason = async (reason) => {
+  const name = String(reason || '').trim().replace(/\s+/g, ' ').slice(0, 150);
+  if (!name) throw fail('Enter a reason');
+  const [[next]] = await pool.query('SELECT COALESCE(MAX(sort_no), 0) + 1 AS n FROM prod_downtime_reasons');
+  // an existing (even hidden) reason with the same name is switched back on instead of duplicated
+  await pool.query(
+    'INSERT INTO prod_downtime_reasons (reason, sort_no) VALUES (?, ?) ON DUPLICATE KEY UPDATE is_active = 1',
+    [name, next.n]
+  );
+  return { reason: name, reasons: await listDowntimeReasons() };
 };
 
 /* ------------------------------------------------------------------ */
@@ -440,6 +469,18 @@ const updateJob = async (id, data) => {
     sets.push('baseline_start = ?', 'baseline_end = ?');
     params.push(bs, be);
   }
+  // What actually happened (saved when the job is marked Done; cleared when it is re-opened)
+  if ('actualStart' in data || 'actualEnd' in data) {
+    const as = data.actualStart || null;
+    const ae = data.actualEnd || null;
+    if ((as && !DATETIME_RE.test(String(as))) || (ae && !DATETIME_RE.test(String(ae)))) throw fail('Actual time must be YYYY-MM-DD HH:MM');
+    sets.push('actual_start = ?', 'actual_end = ?');
+    params.push(as, ae);
+  }
+  if ('actualOperatorId' in data) {
+    sets.push('actual_operator_id = ?');
+    params.push(data.actualOperatorId || null);
+  }
   // Hold: how long the job already ran, and when that first part started
   if ('workedMin' in data) {
     if (!(Number(data.workedMin) >= 0)) throw fail('Worked minutes must be zero or more');
@@ -568,6 +609,8 @@ const setShiftOperator = async (shiftId, data) => {
 };
 
 module.exports = {
+  addDowntimeReason,
+  listDowntimeReasons,
   getBoard,
   listWorkOrders,
   getWorkOrderSetups,

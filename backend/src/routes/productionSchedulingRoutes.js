@@ -26,6 +26,7 @@ router.put('/jobs/:id', manage, handle((req) => service.updateJob(req.params.id,
 router.post('/jobs/:id/move', manage, handle((req) => service.moveJob(req.params.id, req.body.direction)));
 router.delete('/jobs/:id', manage, handle((req) => service.deleteJob(req.params.id)));
 
+router.post('/downtime-reasons', manage, handle((req) => service.addDowntimeReason(req.body && req.body.reason)));
 router.post('/downtime', manage, handle((req) => service.createDowntime(req.body, req.user && req.user.id)));
 router.delete('/downtime/:id', manage, handle((req) => service.deleteDowntime(req.params.id)));
 
