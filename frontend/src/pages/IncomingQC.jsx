@@ -720,6 +720,8 @@ const IncomingQC = ({ initialTab = 'incoming' }) => {
       const inspQty = parseFloat(it.qc_inspection_qty !== undefined && it.qc_inspection_qty !== '' ? it.qc_inspection_qty : recQty) || 0;
       const recWt = parseFloat(it.received_weight || 0);
       const inspWt = parseFloat(it.qc_inspection_weight !== undefined && it.qc_inspection_weight !== '' ? it.qc_inspection_weight : recWt) || 0;
+      // The reason belongs to one decision (tolerance or reject): clear it when the decision changes
+      if (effectiveDecision(items[idx]) !== decision) it.tolerance_reason = '';
       it.qc_decision = decision;
       if (decision === 'REJECT') {
         it.accepted_qty = 0;
@@ -762,7 +764,10 @@ const IncomingQC = ({ initialTab = 'incoming' }) => {
       if (decision === 'TOLERANCE' && !String(it.tolerance_reason || '').trim()) {
         problems.push(`${lineLabel(it, i)}: enter the reason for "Accept with Tolerance"${v.pct > qcTolerancePct + 0.0005 ? ` (variation ${v.pct}% is above the standard ±${qcTolerancePct}% — manual approval)` : ''}.`);
       }
-      return { ...it, qc_decision: decision, tolerance_reason: decision === 'TOLERANCE' ? String(it.tolerance_reason || '').trim() : '' };
+      if (decision === 'REJECT' && !String(it.tolerance_reason || '').trim()) {
+        problems.push(`${lineLabel(it, i)}: enter the reason for "Reject".`);
+      }
+      return { ...it, qc_decision: decision, tolerance_reason: (decision === 'TOLERANCE' || decision === 'REJECT') ? String(it.tolerance_reason || '').trim() : '' };
     });
     if (problems.length) {
       Swal.fire({ icon: 'warning', title: 'Check QC Decision', html: problems.map(p => `<div style="text-align:left;margin:4px 0">• ${p}</div>`).join('') });
@@ -1909,10 +1914,20 @@ const IncomingQC = ({ initialTab = 'incoming' }) => {
             )}
 
             {decision === 'REJECT' && (
-              <span className="text-[10px] text-rose-600 font-semibold">
-                Rejected {parseFloat(item.rejected_qty || 0)} NOS{!isBoughtOutLine(item) ? ` / ${parseFloat(item.rejected_weight || 0)} KG` : ''} · kept out of stock → Pending Returns
-                {(parseFloat(item.accepted_qty) || 0) > 0 ? ` · accepted ${parseFloat(item.accepted_qty)} NOS to stock` : ''}
-              </span>
+              <>
+                <span className="text-[10px] text-rose-600 font-semibold">
+                  Rejected {parseFloat(item.rejected_qty || 0)} NOS{!isBoughtOutLine(item) ? ` / ${parseFloat(item.rejected_weight || 0)} KG` : ''} · kept out of stock → Pending Returns
+                  {(parseFloat(item.accepted_qty) || 0) > 0 ? ` · accepted ${parseFloat(item.accepted_qty)} NOS to stock` : ''}
+                </span>
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={item.tolerance_reason || ''}
+                  onChange={(e) => handleToleranceReasonChange(idx, e.target.value)}
+                  placeholder="Reject reason *"
+                  className={`w-full px-2 py-1 border rounded text-[11px] outline-none ${String(item.tolerance_reason || '').trim() ? 'border-rose-200' : 'border-rose-300 bg-rose-50/40'}`}
+                />
+              </>
             )}
           </div>
         );
@@ -1921,6 +1936,7 @@ const IncomingQC = ({ initialTab = 'incoming' }) => {
     {
       label: 'Item Notes',
       key: 'remarks',
+      width: '240px', // the column was collapsing to a sliver; give the notes input a usable width
       render: (val, _, idx) => (
         <input
           type="text"

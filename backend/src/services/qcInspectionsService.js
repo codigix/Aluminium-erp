@@ -708,6 +708,8 @@ const resolveQcDecision = async (connection, item, tolerancePct) => {
 
   if (decision === 'REJECT') {
     if (rejQty <= 0 && rejWt <= 0.0005) throw qcDecisionError(`${label}: "Reject" needs a rejected quantity or weight.`);
+    // The reason for a rejection is mandatory (stored in the same decision-reason column as the tolerance reason)
+    if (!reason) throw qcDecisionError(`${label}: enter the reason for "Reject".`);
   } else {
     if (rejQty > 0 || rejWt > 0.0005) {
       throw qcDecisionError(`${label}: has a rejected quantity/weight — choose "Reject" (the accepted part still goes to stock).`);
@@ -720,7 +722,7 @@ const resolveQcDecision = async (connection, item, tolerancePct) => {
       if (!reason) throw qcDecisionError(`${label}: enter the reason for "Accept with Tolerance".`);
     }
   }
-  return { decision, diff, pct, reason: decision === 'TOLERANCE' ? reason : null };
+  return { decision, diff, pct, reason: (decision === 'TOLERANCE' || decision === 'REJECT') ? reason : null };
 };
 
 // Validate + store one line's decision (decision_by / decision_at change only when the decision or reason changes)
@@ -1546,7 +1548,10 @@ const getRejectedItems = async (filters = {}) => {
         qci.item_code,
         qci.rejected_qty as rejected_qty,
         'REJECTED' as item_status,
-        qci.remarks as item_remarks,
+        COALESCE(
+          NULLIF(CASE WHEN qci.qc_decision = 'REJECT' THEN TRIM(qci.tolerance_reason) END, ''),
+          NULLIF(TRIM(qci.remarks), '')
+        ) as item_remarks,
         qc.inspection_date as date,
         g.po_number as po_number,
         qc.grn_id as ref_id,

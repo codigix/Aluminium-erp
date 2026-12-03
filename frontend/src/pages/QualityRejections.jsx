@@ -143,7 +143,7 @@ const QualityRejections = () => {
       label: 'Reason/Remarks',
       key: 'item_remarks',
       render: (val) => (
-        <p className="text-xs text-slate-500 italic max-w-xs truncate">
+        <p className={`text-xs max-w-xs whitespace-normal break-words ${val ? 'text-rose-700 font-medium' : 'text-slate-500 italic'}`} title={val || undefined}>
           {val || 'No remarks provided'}
         </p>
       )
