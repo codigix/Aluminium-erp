@@ -180,9 +180,13 @@ const runSchedule = (jobs, machines, shifts, downtimes, mode, baseDate, nowAbs =
   machines.forEach((m) => {
     const intervals = machineIntervals(shifts, downtimes, m.id, mode, baseDate);
     let cur = 0;
+    // a job held for an urgent job continues right after that urgent job (even when it was put inside a past time)
+    let urgentBefore = false;
     jobs
       .filter((j) => j.machineId === m.id)
       .forEach((j) => {
+        const holdNow = j.status === 'HOLD' && !urgentBefore ? nowAbs : 0;
+        if (j.isUrgent && j.status !== 'DONE') urgentBefore = true;
         // Finished job with its real start/end saved in the database: draw it from those times (not recalculated).
         // The jobs after it start once it has finished.
         if (mode === 'actual' && j.status === 'DONE' && j.actualStart && j.actualEnd) {
@@ -196,14 +200,14 @@ const runSchedule = (jobs, machines, shifts, downtimes, mode, baseDate, nowAbs =
         const worked = mode === 'actual' && j.workedFrom ? Math.min(Number(j.workedMin || 0), total) : 0;
         if (worked > 0) {
           const first = place(absOf(baseDate, j.workedFrom), worked, intervals);
-          const from = Math.max(cur, first.end, j.status === 'HOLD' ? nowAbs : 0, j.resumeAfter || 0);
+          const from = Math.max(cur, first.end, holdNow, j.resumeAfter || 0);
           const rest = total - worked > 0 ? place(from, total - worked, intervals) : { segs: [], end: first.end };
           const end = rest.segs.length ? rest.end : first.end;
           result[j.id] = { segs: [...first.segs, ...rest.segs], start: first.start, end, dur: total, workedN: first.segs.length };
           cur = end;
         } else {
           const notBefore = j.fixedStart ? absOf(baseDate, j.fixedStart) : 0;
-          const from = Math.max(cur, notBefore, j.status === 'HOLD' ? nowAbs : 0);
+          const from = Math.max(cur, notBefore, holdNow);
           const r = place(from, total, intervals);
           result[j.id] = { ...r, dur: total, workedN: 0 };
           cur = r.end;
@@ -1091,11 +1095,18 @@ const ProductionScheduling = () => {
       return;
     }
     const held = r.status === 'HOLD';
-    const h = held ? { holdAbs: Math.max(nowAbs, r.a.segs[0]?.s ?? nowAbs), worked: Number(r.workedMin || 0), workedFrom: r.workedFrom } : holdInfo(r);
+    // now is inside the job's time: hold it now. Otherwise (job time already passed / still ahead) the urgent job
+    // starts at the job's start, and the Start time on the form can be set to any time inside the job.
+    const nowInside = nowAbs >= r.a.start && nowAbs < r.a.end;
+    const h = held
+      ? { holdAbs: Math.max(nowAbs, r.a.segs[0]?.s ?? nowAbs), worked: Number(r.workedMin || 0), workedFrom: r.workedFrom }
+      : nowInside
+        ? holdInfo(r)
+        : { holdAbs: r.a.start, worked: 0, workedFrom: null };
     setUrgentCtx({
       heldId: r.id,
       machineId: r.machineId,
-      holdDt: absToDt(Math.max(h.holdAbs, nowAbs)),
+      holdDt: absToDt(held ? Math.max(h.holdAbs, nowAbs) : h.holdAbs),
       worked: h.worked,
       workedFrom: h.workedFrom,
       alreadyHeld: held,
@@ -1144,7 +1155,8 @@ const ProductionScheduling = () => {
   // What is saved with a finished job: real start, real end and the operator who ran it
   const doneFields = (r, endAbs) => ({
     actualStart: absToDt(r.a.start),
-    actualEnd: absToDt(endAbs ?? r.a.end),
+    // Done pressed while the job is still expected to run: it finished now, not at its future expected end
+    actualEnd: absToDt(endAbs ?? (nowAbs > r.a.start && nowAbs < r.a.end ? nowAbs : r.a.end)),
     actualOperatorId: operatorOf(r) || null
   });
   // The job's work inside the shift being viewed (Day plan window), up to now: what "Complete this shift" would save
@@ -1333,7 +1345,7 @@ const ProductionScheduling = () => {
         const w = pct(sg.e) - l;
         if (w <= 0.15) return null;
         // dashed = still only expected: a pending job, or the part of a held job that runs after the hold
-        const projected = !(r.isUrgent && force) && mode === 'actual' && (r.status === 'PENDING' || (r.status === 'HOLD' && i >= (r.a.workedN || 0)) || (r.resumeAfter > 0 && sg.s >= r.resumeAfter));
+        const projected = mode === 'actual' && (r.status === 'PENDING' || (r.status === 'RUNNING' && sg.s >= nowAbs) || (r.status === 'HOLD' && i >= (r.a.workedN || 0)) || (r.resumeAfter > 0 && sg.s >= r.resumeAfter));
         const late = mode === 'actual' && sg.e > (r.p ? r.p.end : sg.e);
         return (
           <div
@@ -1347,13 +1359,13 @@ const ProductionScheduling = () => {
               height: 15,
               background: mode === 'plan' ? `${colour}55` : projected ? '#fff' : colour,
               color: mode === 'plan' ? '#334155' : projected ? colour : '#fff',
-              border: r.isUrgent ? '1.5px solid #e11d48' : mode === 'plan' ? `1px solid ${colour}` : projected ? `1.5px dashed ${colour}` : 'none',
+              border: r.isUrgent ? `1.5px ${projected ? 'dashed' : 'solid'} #e11d48` : mode === 'plan' ? `1px solid ${colour}` : projected ? `1.5px dashed ${colour}` : 'none',
               boxShadow: late ? 'inset -4px 0 0 #dc2626' : 'none'
             }}
             title={`${r.operation} • ${mode === 'plan' ? 'Plan' : projected ? 'Expected' : 'Actual'} ${stamp(sg.s)} – ${stamp(sg.e)} • ${r.qty} × ${r.cycleMin}m = ${Math.round(mode === 'plan' ? r.planned : r.actualDur)}m`}
           >
             {r.isUrgent && mode === 'actual'
-              ? w > 14 ? `⚡ ${hm12(Math.max(sg.s, winS))}–${hm12(Math.min(sg.e, winE))}` : w > 2 ? '⚡' : ''
+              ? w > 14 ? `⚡ ${projected ? 'Expected ' : ''}${hm12(Math.max(sg.s, winS))}–${hm12(Math.min(sg.e, winE))}` : w > 2 ? '⚡' : ''
               : w > 10 ? `${mode === 'plan' ? 'Plan' : projected ? 'Expected' : 'Actual'} ${hm12(Math.max(sg.s, winS))}–${hm12(Math.min(sg.e, winE))}${mode === 'plan' && w > 24 && opName(viewOperatorOf(r)) ? ` • ${opName(viewOperatorOf(r))}` : ''}` : ''}
           </div>
         );
