@@ -3511,6 +3511,34 @@ const ensureCompanyMasterTable = async () => {
   }
 };
 
+// Admin Master: Admin approvers (name, contact, designation, authorized signature) with an optional login (user_id)
+const ensureAdminMasterTable = async () => {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS admin_master (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        admin_name VARCHAR(255) NOT NULL,
+        email VARCHAR(255) NOT NULL,
+        mobile VARCHAR(30) NULL,
+        designation VARCHAR(120) NOT NULL DEFAULT 'Admin Approver',
+        authorized_signature VARCHAR(500) NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+        user_id INT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_admin_master_email (email),
+        KEY idx_admin_master_user (user_id)
+      );
+    `);
+  } catch (error) {
+    console.error('Admin Master table synchronization failed:', error.message);
+  } finally {
+    if (connection) connection.release();
+  }
+};
+
 const ensureCompanyMasterColumns = async () => {
   let connection;
   try {
@@ -3651,13 +3679,34 @@ const ensureProductionSchedulingTables = async () => {
       ['baseline_start', 'DATETIME NULL'],
       ['baseline_end', 'DATETIME NULL'],
       ['worked_min', 'DECIMAL(10,2) NOT NULL DEFAULT 0.00'],
-      ['worked_from', 'DATETIME NULL']
+      ['worked_from', 'DATETIME NULL'],
+      // Mirrors prisma/migrations/20261203120000_production_scheduling_actuals
+      ['actual_start', 'DATETIME NULL'],
+      ['actual_end', 'DATETIME NULL'],
+      ['actual_operator_id', 'INT NULL']
     ];
     for (const [name, definition] of extraJobCols) {
       if (!jobCols.some((c) => c.Field === name)) {
         await connection.query(`ALTER TABLE prod_schedule_jobs ADD COLUMN ${name} ${definition}`);
       }
     }
+    // Mirrors prisma/migrations/20261203130000_production_downtime_reasons
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS prod_downtime_reasons (
+        id INT NOT NULL AUTO_INCREMENT,
+        reason VARCHAR(150) NOT NULL,
+        is_active TINYINT(1) NOT NULL DEFAULT 1,
+        sort_no INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_prod_downtime_reasons_reason (reason)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    await connection.query(
+      `INSERT IGNORE INTO prod_downtime_reasons (reason, sort_no) VALUES
+        ('Tool Breakage', 1), ('Machine Breakdown', 2), ('No Operator', 3), ('Power Failure', 4),
+        ('Material Shortage', 5), ('Maintenance', 6), ('Setting / Calibration', 7)`
+    );
     await connection.query(`
       CREATE TABLE IF NOT EXISTS prod_machine_downtime (
         id INT NOT NULL AUTO_INCREMENT,
@@ -3693,6 +3742,7 @@ const bootstrapDatabase = async () => {
   await ensureWorkstationColumns();
   await ensureCompanyMasterTable();
   await ensureCompanyMasterColumns();
+  await ensureAdminMasterTable();
   await ensureMaterialColumns();
   await ensureGrnStatus();
   await ensureSchema();

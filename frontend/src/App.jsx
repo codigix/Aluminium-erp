@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import CompanyMaster from './pages/CompanyMaster'
 import AdminCompanyMaster from './pages/AdminCompanyMaster'
+import AdminMaster from './pages/AdminMaster'
 import ClientContacts from './pages/ClientContacts'
 import CustomerPO from './pages/CustomerPO'
 import SalesOrders from './pages/SalesOrders'
@@ -113,7 +114,7 @@ import './index.css'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000');
 const API_HOST = API_BASE
-const MODULE_IDS = ['dashboard', 'admin-dashboard', 'project-analysis', 'sales-report', 'approved-quotations', 'active-clients', 'sales-report-details', 'procurement-report', 'production-report', 'inventory-report', 'accounts-report', 'oee-analysis', 'machine-analysis', 'material-consumption', 'sales-dashboard', 'design-dashboard', 'production-dashboard', 'procurement-dashboard', 'item-master', 'company-master', 'client-contacts', 'customer-master', 'customer-po', 'sales-order', 'sales-invoice', 'customer-drawing', 'client-quotations', 'quotation-form', 'part-tracking', 'vendor-management', 'suppliers', 'quotations', 'purchase-orders', 'po-receipts', 'purchase-returns', 'po-receipt-details', 'inventory-dashboard', 'quality-dashboard', 'accounts-dashboard', 'po-material-request', 'grn', 'qc-inspections', 'stock-ledger', 'stock-balance', 'incoming-qc', 'quality-rejections', 'quality-reports', 'quality-rejection-entry', 'warehouses', 'design-orders', 'drawing-master', 'bom-creation', 'routing-operations', 'process-sheet', 'bom-approval', 'bom-form', 'workstation-master', 'operation-master', 'project-requests', 'material-requirements', 'production-plan', 'production-scheduling', 'work-order', 'work-order-form', 'job-card', 'sub-contract-challans', 'stock-entries', 'incoming-orders', 'vendor-inward-challans', 'invoice-received', 'payment-processing', 'payment-received', 'record-payment-received', 'record-payment-made', 'payment-history', 'customer-payment-history', 'ledger-statement', 'bank-accounts', 'shipment-dashboard', 'shipment-orders', 'shipment-planning', 'dispatch-management', 'delivery-challan', 'shipment-tracking', 'shipment-returns', 'shipment-reports', 'work-order-details', 'grn-po-details', 'qc-grn-details', 'shipment-details', 'transaction-details', 'stock-details', 'admin-company-master', 'database-backup', 'quotation-approvals']
+const MODULE_IDS = ['dashboard', 'admin-dashboard', 'project-analysis', 'sales-report', 'approved-quotations', 'active-clients', 'sales-report-details', 'procurement-report', 'production-report', 'inventory-report', 'accounts-report', 'oee-analysis', 'machine-analysis', 'material-consumption', 'sales-dashboard', 'design-dashboard', 'production-dashboard', 'procurement-dashboard', 'item-master', 'company-master', 'client-contacts', 'customer-master', 'customer-po', 'sales-order', 'sales-invoice', 'customer-drawing', 'client-quotations', 'quotation-form', 'part-tracking', 'vendor-management', 'suppliers', 'quotations', 'purchase-orders', 'po-receipts', 'purchase-returns', 'po-receipt-details', 'inventory-dashboard', 'quality-dashboard', 'accounts-dashboard', 'po-material-request', 'grn', 'qc-inspections', 'stock-ledger', 'stock-balance', 'incoming-qc', 'quality-rejections', 'quality-reports', 'quality-rejection-entry', 'warehouses', 'design-orders', 'drawing-master', 'bom-creation', 'routing-operations', 'process-sheet', 'bom-approval', 'bom-form', 'workstation-master', 'operation-master', 'project-requests', 'material-requirements', 'production-plan', 'production-scheduling', 'work-order', 'work-order-form', 'job-card', 'sub-contract-challans', 'stock-entries', 'incoming-orders', 'vendor-inward-challans', 'invoice-received', 'payment-processing', 'payment-received', 'record-payment-received', 'record-payment-made', 'payment-history', 'customer-payment-history', 'ledger-statement', 'bank-accounts', 'shipment-dashboard', 'shipment-orders', 'shipment-planning', 'dispatch-management', 'delivery-challan', 'shipment-tracking', 'shipment-returns', 'shipment-reports', 'work-order-details', 'grn-po-details', 'qc-grn-details', 'shipment-details', 'transaction-details', 'stock-details', 'admin-company-master', 'admin-master', 'database-backup', 'quotation-approvals']
 const DEFAULT_MODULE = 'dashboard'
 const HOME_PLANT_STATE = (import.meta.env.VITE_PLANT_STATE || 'maharashtra').toLowerCase()
 const currencyFormatter = new Intl.NumberFormat('en-IN', {
@@ -217,7 +218,7 @@ const DEPARTMENT_MODULES = {
     'dashboard', 'admin-dashboard', 'project-analysis', 'sales-report', 'approved-quotations', 'sales-report-details', 'procurement-report', 'production-report', 'inventory-report', 'accounts-report', 'oee-analysis', 'machine-analysis', 'material-consumption',
     'quality-reports',
     'payment-received', 'record-payment-received', 'record-payment-made', 'payment-history', 'customer-payment-history', 'bank-accounts',
-    'shipment-tracking', 'shipment-reports', 'work-order-details', 'grn-po-details', 'stock-details', 'active-clients', 'suppliers', 'admin-company-master', 'sales-invoice',
+    'shipment-tracking', 'shipment-reports', 'work-order-details', 'grn-po-details', 'stock-details', 'active-clients', 'suppliers', 'admin-company-master', 'admin-master', 'sales-invoice',
     'quotation-approvals'
   ]
 }
@@ -1248,6 +1249,7 @@ function App() {
     { label: 'Active Clients', moduleId: 'active-clients', icon: 'users', indent: true, deptCode: 'ADMIN', prefix: '/admin' },
     { label: 'Suppliers', moduleId: 'suppliers', icon: 'truck', indent: true, deptCode: 'ADMIN', prefix: '/admin' },
     { label: 'Company Master', moduleId: 'admin-company-master', icon: 'building', indent: true, deptCode: 'ADMIN', prefix: '/admin' },
+    { label: 'Admin Master', moduleId: 'admin-master', icon: 'shield-check', indent: true, deptCode: 'ADMIN', prefix: '/admin' },
     { label: 'Database Backup', moduleId: 'database-backup', icon: 'database', indent: true, deptCode: 'ADMIN', prefix: '/admin' },
     { label: 'Company Master', moduleId: 'company-master', icon: 'building', indent: true, prefix: sidebarDept ? `/${DEPARTMENT_PREFIXES[sidebarDept]}` : '' },
     { label: 'Client Contacts', moduleId: 'client-contacts', icon: 'users', indent: true, prefix: sidebarDept ? `/${DEPARTMENT_PREFIXES[sidebarDept]}` : '' },
@@ -1272,7 +1274,7 @@ function App() {
     { label: 'PRODUCTION', isGroup: true, groupId: 'production-group' },
     { label: 'Production Plan', moduleId: 'production-plan', icon: 'calendar', indent: true, prefix: '/production' },
     { label: 'Production Scheduling', moduleId: 'production-scheduling', icon: 'activity', indent: true, prefix: '/production' },
-    { label: 'Work Order', moduleId: 'work-order', icon: 'wrench', indent: true, prefix: '/production' },
+    { label: 'Work Order', moduleId: 'work-order', icon: 'wrench', indent: true, prefix: '/production', hiddenInMenu: true }, // menu entry hidden; the page and its links still work
     { label: 'Job Card', moduleId: 'job-card', icon: 'signature', indent: true, prefix: '/production' },
     { label: 'Subcontract Challans', moduleId: 'sub-contract-challans', icon: 'truck', indent: true, prefix: '/production' },
     { label: 'Workstations', moduleId: 'workstation-master', icon: 'cpu', indent: true, prefix: '/production' },
@@ -1441,7 +1443,7 @@ function App() {
         }
       }
 
-      return isAllowedModule && isCorrectDept ? item : null
+      return isAllowedModule && isCorrectDept && !item.hiddenInMenu ? item : null
     }).filter(Boolean)
 
     return processedItems.filter((item, index) => {
@@ -2176,6 +2178,10 @@ function App() {
 
                 {activeModule === 'admin-company-master' && (
                   <AdminCompanyMaster />
+                )}
+
+                {activeModule === 'admin-master' && (
+                  <AdminMaster />
                 )}
 
                 {activeModule === 'quotation-approvals' && (

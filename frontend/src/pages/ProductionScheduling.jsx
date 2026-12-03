@@ -3,12 +3,11 @@ import { createPortal } from 'react-dom';
 import {
   ChevronDown, Search,
   CalendarClock, ChevronLeft, ChevronRight, Clock, Gauge, AlertTriangle, CheckCircle2, Plus, Trash2,
-  ArrowUp, ArrowDown, Truck, Wrench, Users, BarChart3, Timer, Activity, Play, Check, X, RefreshCw, Sun, Moon
+  ArrowUp, ArrowDown, Truck, Wrench, Users, BarChart3, Timer, Activity, Play, Check, X, RefreshCw, Sun, Moon, ClipboardList
 } from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000');
 
-const DOWNTIME_REASONS = ['Tool Breakage', 'Machine Breakdown', 'No Operator', 'Power Failure', 'Material Shortage', 'Maintenance', 'Setting / Calibration'];
 const OUTSOURCE_STAGES = ['Challan Created', 'Sent to Vendor', 'In Process', 'Received', 'QC Done'];
 
 const API_TIMEOUT_MS = 20000;
@@ -44,6 +43,7 @@ const api = async (path, options = {}) => {
 /* Time helpers (minutes counted from 00:00 of the base date = today) */
 /* ------------------------------------------------------------------ */
 const DAY = 1440;
+const MIN_DAY_IDX = -30; // oldest day that can be opened (finished jobs of the last 30 days are loaded)
 const toMin = (t) => {
   if (!t) return 0;
   const [h, m] = t.split(':').map(Number);
@@ -174,6 +174,15 @@ const runSchedule = (jobs, machines, shifts, downtimes, mode, baseDate, nowAbs =
     jobs
       .filter((j) => j.machineId === m.id)
       .forEach((j) => {
+        // Finished job with its real start/end saved in the database: draw it from those times (not recalculated).
+        // The jobs after it start once it has finished.
+        if (mode === 'actual' && j.status === 'DONE' && j.actualStart && j.actualEnd) {
+          const s = absOf(baseDate, j.actualStart);
+          const e = absOf(baseDate, j.actualEnd);
+          result[j.id] = { segs: [{ s, e }], start: s, end: e, dur: j.actualMin != null ? Number(j.actualMin) : e - s, workedN: 0 };
+          cur = Math.max(cur, e);
+          return;
+        }
         const total = mode === 'actual' && j.actualMin != null ? Number(j.actualMin) : plannedMinOf(j);
         const worked = mode === 'actual' && j.workedFrom ? Math.min(Number(j.workedMin || 0), total) : 0;
         if (worked > 0) {
@@ -372,7 +381,7 @@ const Section = ({ title, hint, right, children, className = '' }) => (
 /* ------------------------------------------------------------------ */
 const ProductionScheduling = () => {
   const baseDate = useMemo(() => iso(new Date()), []);
-  const [board, setBoard] = useState({ machines: [], operators: [], shifts: [], jobs: [], downtimes: [] });
+  const [board, setBoard] = useState({ machines: [], operators: [], shifts: [], jobs: [], downtimes: [], downtimeReasons: [] });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState(null);
@@ -393,12 +402,13 @@ const ProductionScheduling = () => {
   const [asmId, setAsmId] = useState(''); // assembly (or single part) chosen in the first field of the job form
   const [setups, setSetups] = useState([]);
   const [job, setJob] = useState({ woId: '', setup: '', qty: 1, machineId: '', operatorId: '', vendor: '', dueDate: '' });
-  const [dt, setDt] = useState({ machineId: '', date: baseDate, start: '10:00', end: '10:30', planned: true, reason: DOWNTIME_REASONS[5] });
+  const [dt, setDt] = useState({ machineId: '', date: baseDate, start: '10:00', end: '10:30', planned: true, reason: '' });
   const [finishAt, setFinishAt] = useState('');
   const [actualInput, setActualInput] = useState('');
   const [shiftDraft, setShiftDraft] = useState({});
 
   const { machines, operators, shifts, downtimes } = board;
+  const downtimeReasons = board.downtimeReasons || []; // reasons come from the database
   const jobsAll = board.jobs;
   const inHouse = useMemo(() => jobsAll.filter((j) => j.executionType !== 'OUTSOURCE'), [jobsAll]);
   const outsourced = useMemo(() => jobsAll.filter((j) => j.executionType === 'OUTSOURCE'), [jobsAll]);
@@ -469,7 +479,7 @@ const ProductionScheduling = () => {
   const prevShift = () => {
     const i = shifts.findIndex((s) => selShift && s.id === selShift.id);
     if (i > 0) setShiftId(shifts[i - 1].id);
-    else if (dayIdx > 0) {
+    else if (dayIdx > MIN_DAY_IDX) {
       setDayIdx((d) => d - 1);
       setShiftId(shifts[shifts.length - 1].id);
     }
@@ -510,7 +520,7 @@ const ProductionScheduling = () => {
     return shifts.find((s) => (m >= toMin(s.start) && m < shEnd(s)) || (m + DAY >= toMin(s.start) && m + DAY < shEnd(s)));
   };
   const defaultOperatorId = (machineId, startAbs) => shiftAt(startAbs)?.operators?.[machineId] ?? null;
-  const operatorOf = (j) => j.operatorId ?? defaultOperatorId(j.machineId, plan[j.id]?.start ?? winS);
+  const operatorOf = (j) => (j.status === 'DONE' && j.actualOperatorId) ? j.actualOperatorId : (j.operatorId ?? defaultOperatorId(j.machineId, plan[j.id]?.start ?? winS));
 
   const absToDt = (abs) => `${iso(addDays(baseDate, Math.floor(abs / DAY)))} ${hhmm(abs)}`;
 
@@ -992,6 +1002,12 @@ const ProductionScheduling = () => {
       restore.length ? 'Urgent job removed — the held job is back to its previous time' : 'Job removed'
     );
   };
+  // What is saved with a finished job: real start, real end and the operator who ran it
+  const doneFields = (r, endAbs) => ({
+    actualStart: absToDt(r.a.start),
+    actualEnd: absToDt(endAbs ?? r.a.end),
+    actualOperatorId: operatorOf(r) || null
+  });
   // Finish a job at a given end date-time ('YYYY-MM-DDTHH:MM'); returns true when saved
   const completeAt = (r, dt) => {
     if (!dt) return false;
@@ -1003,16 +1019,22 @@ const ProductionScheduling = () => {
     // a job that was on hold only counts the time after it restarted, plus what it ran before
     const restStart = r.a.workedN ? r.a.segs[r.a.workedN]?.s ?? r.a.start : r.a.start;
     const mins = Number(r.workedMin || 0) + workMinBetween(restStart, endAbs, machineIntervals(shifts, downtimes, r.machineId, 'actual', baseDate));
-    patchJob(r.id, { actualMin: Math.round(mins), status: 'DONE' }, 'Job done — later jobs re-planned');
+    patchJob(r.id, { actualMin: Math.round(mins), status: 'DONE', ...doneFields(r, endAbs) }, 'Job done — later jobs re-planned');
     setFinishAt('');
     return true;
   };
 
+  // Add a new downtime reason to the database list
+  const addReason = () => {
+    const name = (window.prompt('New downtime reason') || '').trim();
+    if (!name) return;
+    run(async () => { await api('/downtime-reasons', { method: 'POST', body: { reason: name } }); setDt((d) => ({ ...d, reason: name })); }, 'Reason added');
+  };
   const addDowntime = () => {
     const startAt = `${dt.date} ${dt.start}`;
     const endDate = dt.end <= dt.start ? iso(addDays(dt.date, 1)) : dt.date;
     run(
-      () => api('/downtime', { method: 'POST', body: { machineId: Number(dt.machineId || machines[0]?.id), startAt, endAt: `${endDate} ${dt.end}`, reason: dt.reason, planned: dt.planned } }),
+      () => api('/downtime', { method: 'POST', body: { machineId: Number(dt.machineId || machines[0]?.id), startAt, endAt: `${endDate} ${dt.end}`, reason: dt.reason || downtimeReasons[0] || '', planned: dt.planned } }),
       'Downtime saved'
     );
   };
@@ -1457,14 +1479,14 @@ const ProductionScheduling = () => {
       {/* Tabs + filters on one line (compact, no scrollbar) */}
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-slate-200">
         <div className="flex flex-nowrap">
-          {[['plan', 'Plan a job', Plus], ['day', 'Day plan', CalendarClock], ['week', 'Week', Gauge]].map(([id, label, Icon]) => (
+          {[['plan', 'Plan a job', Plus], ['day', 'Day plan', CalendarClock], ['jobs', 'Day jobs', ClipboardList], ['week', 'Week', Gauge]].map(([id, label, Icon]) => (
             <button key={id} onClick={() => setView(id)} className={`flex items-center gap-1 px-2.5 py-2 text-xs whitespace-nowrap border-b-2 -mb-px ${view === id ? 'border-indigo-600 text-indigo-700 font-semibold' : 'border-transparent text-slate-500 hover:text-slate-800'}`}><Icon size={13} /> {label}</button>
           ))}
         </div>
         <div className="flex flex-nowrap items-center gap-1.5 py-1">
           <button className="h-7 px-2 text-[11px] rounded-md border border-slate-200 bg-white hover:bg-slate-50" onClick={() => setDayIdx(0)}>Today</button>
           <div className="h-7 flex items-center bg-white border border-slate-200 rounded-md">
-            <button className="px-1 h-full hover:bg-slate-50 disabled:opacity-30" disabled={dayIdx === 0} onClick={() => setDayIdx((d) => Math.max(d - 1, 0))}><ChevronLeft size={13} /></button>
+            <button className="px-1 h-full hover:bg-slate-50 disabled:opacity-30" disabled={dayIdx <= MIN_DAY_IDX} onClick={() => setDayIdx((d) => Math.max(d - 1, MIN_DAY_IDX))}><ChevronLeft size={13} /></button>
             <span className="px-1 text-[11px] font-medium text-slate-700 whitespace-nowrap">{dateLabel(baseDate, dayIdx, false)}</span>
             <button className="px-1 h-full hover:bg-slate-50" onClick={() => setDayIdx((d) => d + 1)}><ChevronRight size={13} /></button>
           </div>
@@ -1493,7 +1515,10 @@ const ProductionScheduling = () => {
                 <button onClick={() => setDt({ ...dt, planned: true })} className={`flex-1 h-8 rounded-md border text-[11px] ${dt.planned ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium' : 'border-slate-200'}`}>Scheduled</button>
                 <button onClick={() => setDt({ ...dt, planned: false })} className={`flex-1 h-8 rounded-md border text-[11px] ${!dt.planned ? 'bg-rose-50 border-rose-300 text-rose-800 font-medium' : 'border-slate-200'}`}>Breakdown</button>
               </div>
-              <SearchSelect value={dt.reason} onChange={(v) => setDt({ ...dt, reason: v })} options={DOWNTIME_REASONS.map((r) => ({ value: r, label: r }))} placeholder="Reason…" />
+              <div className="flex gap-1">
+                <div className="flex-1 min-w-0"><SearchSelect value={dt.reason || downtimeReasons[0] || ''} onChange={(v) => setDt({ ...dt, reason: v })} options={downtimeReasons.map((r) => ({ value: r, label: r }))} placeholder="Reason…" /></div>
+                <button type="button" className="h-8 px-2 rounded-md border border-slate-200 text-[11px] text-slate-600 hover:bg-slate-50 whitespace-nowrap" title="Add a new downtime reason to the list" onClick={addReason}><Plus size={12} className="inline" /> Reason</button>
+              </div>
               <button className={`${btnPrimary} w-full bg-rose-600 hover:bg-rose-700`} disabled={!machines.length} onClick={addDowntime}><Plus size={14} /> Save downtime</button>
               <p className="text-[10px] text-slate-400">Scheduled downtime blocks the plan. A breakdown blocks the actual lane and moves later jobs.</p>
             </div>
@@ -1511,7 +1536,7 @@ const ProductionScheduling = () => {
               <button className="h-8 px-3 flex items-center gap-1 text-xs font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm" onClick={() => openPlan()}><Plus size={14} /> Plan job</button>
               {selShift && (
               <div className="flex items-center h-8 bg-white border border-slate-200 rounded-md shadow-sm">
-                <button className="h-full px-2 text-slate-500 hover:bg-slate-50 hover:text-slate-800 rounded-l-md disabled:opacity-30" disabled={dayIdx === 0 && shifts.findIndex((s) => s.id === selShift.id) === 0} onClick={prevShift} title="Previous shift"><ChevronLeft size={15} /></button>
+                <button className="h-full px-2 text-slate-500 hover:bg-slate-50 hover:text-slate-800 rounded-l-md disabled:opacity-30" disabled={dayIdx <= MIN_DAY_IDX && shifts.findIndex((s) => s.id === selShift.id) === 0} onClick={prevShift} title="Previous shift"><ChevronLeft size={15} /></button>
                 <span key={`${dayIdx}-${selShift.id}`} className="px-3 flex items-center gap-1.5 text-xs font-medium text-slate-700 whitespace-nowrap border-x border-slate-100">
                   {toMin(selShift.end) <= toMin(selShift.start) ? <Moon size={13} className="text-indigo-500" /> : <Sun size={13} className="text-amber-500" />}
                   {selShift.name}
@@ -1627,6 +1652,11 @@ const ProductionScheduling = () => {
         </Section>
           </div>
 
+        </>
+      )}
+
+      {view === 'jobs' && (
+        <>
       {/* Day list */}
       <Section title={`Jobs on ${dateLabel(baseDate, dayIdx)}${selShift ? ` — ${selShift.name}` : ''}`} hint="per machine, in running order">
         <div className="overflow-x-auto">
@@ -1920,7 +1950,7 @@ const ProductionScheduling = () => {
                 </div>
                 <div className="flex gap-1">
                   {['PENDING', 'RUNNING', 'DONE'].map((s) => (
-                    <button key={s} onClick={() => patchJob(sel.id, { status: s })} className={`flex-1 h-8 rounded-md border text-[11px] ${sel.status === s ? STATUS_STYLE[s] + ' font-medium' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}>{STATUS_LABEL[s]}</button>
+                    <button key={s} onClick={() => patchJob(sel.id, s === 'DONE' ? { status: s, ...doneFields(sel) } : { status: s, ...(sel.status === 'DONE' ? { actualStart: null, actualEnd: null, actualOperatorId: null } : {}) })} className={`flex-1 h-8 rounded-md border text-[11px] ${sel.status === s ? STATUS_STYLE[s] + ' font-medium' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}>{STATUS_LABEL[s]}</button>
                   ))}
                 </div>
                 {sel.status === 'HOLD' && (
@@ -1963,7 +1993,7 @@ const ProductionScheduling = () => {
                   </div>
                   <div className="flex items-center gap-2">
                     <input type="number" min="0" className={`${inputCls} flex-1`} placeholder={`Or actual minutes (plan ${Math.round(sel.planned)})`} value={actualInput} onChange={(e) => setActualInput(e.target.value)} />
-                    <button className={btnGhost} disabled={actualInput === ''} onClick={() => { patchJob(sel.id, { actualMin: Number(actualInput), status: 'DONE' }, 'Actual time saved, later jobs re-planned'); closeJob(); }}>Save</button>
+                    <button className={btnGhost} disabled={actualInput === ''} onClick={() => { const mins = Number(actualInput); const rs = sel.a.workedN ? sel.a.segs[sel.a.workedN]?.s ?? sel.a.start : sel.a.start; const rest = Math.max(mins - Number(sel.workedMin || 0), 0); const endAbs = rest > 0 ? place(rs, rest, machineIntervals(shifts, downtimes, sel.machineId, 'actual', baseDate)).end : rs; patchJob(sel.id, { actualMin: mins, status: 'DONE', ...doneFields(sel, endAbs) }, 'Actual time saved, later jobs re-planned'); closeJob(); }}>Save</button>
                   </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
