@@ -3730,6 +3730,18 @@ const ensureProductionSchedulingTables = async () => {
         KEY idx_prod_job_shift_logs_start (start_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
+    // Mirrors prisma/migrations/20261203170000_production_job_shift_operators
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS prod_job_shift_operators (
+        id INT NOT NULL AUTO_INCREMENT,
+        job_id INT NOT NULL,
+        shift_start DATETIME NOT NULL,
+        operator_id INT NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_prod_job_shift_operators (job_id, shift_start)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
     // Mirrors prisma/migrations/20261203160000_production_job_shift_log_details
     for (const [col, ddl] of [
       ['planned_qty', 'DECIMAL(12,2) NULL'],

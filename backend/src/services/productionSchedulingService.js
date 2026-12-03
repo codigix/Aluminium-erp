@@ -160,8 +160,16 @@ const getBoard = async () => {
     endAt: l.end_at
   }));
 
+  const [shiftOpRows] = await pool.query(
+    `SELECT job_id, operator_id, DATE_FORMAT(shift_start, '%Y-%m-%d %H:%i') AS shift_start
+     FROM prod_job_shift_operators
+     WHERE shift_start >= DATE_SUB(NOW(), INTERVAL 31 DAY)`
+  );
+  const jobShiftOperators = shiftOpRows.map((r) => ({ jobId: r.job_id, shiftStart: r.shift_start, operatorId: r.operator_id }));
+
   return {
     shiftLogs,
+    jobShiftOperators,
     machines: machines.map((m) => ({ id: m.id, code: m.workstation_code, name: m.workstation_name, type: m.workstation_type })),
     operators,
     shifts,
@@ -211,6 +219,60 @@ const addShiftLog = async (jobId, data = {}, userId = null) => {
       [Math.round(minutes), `${startAt}:00`, jobId]
     );
   }
+  return { ok: true };
+};
+
+// Remove a wrongly entered shift entry: the minutes it added come off the job; the saved plan (baseline) is never touched.
+const deleteShiftLog = async (jobId, logId) => {
+  const [[log]] = await pool.query('SELECT id, minutes_worked FROM prod_job_shift_logs WHERE id = ? AND job_id = ?', [logId, jobId]);
+  if (!log) throw fail('Shift entry not found', 404);
+  const [[job]] = await pool.query('SELECT status FROM prod_schedule_jobs WHERE id = ?', [jobId]);
+  if (!job) throw fail('Job not found', 404);
+  if (job.status === 'DONE') throw fail('This job is already done. Set it back to Running before removing a shift entry');
+  await pool.query('DELETE FROM prod_job_shift_logs WHERE id = ?', [logId]);
+  const [[left]] = await pool.query('SELECT COUNT(*) AS n, MIN(start_at) AS first_start FROM prod_job_shift_logs WHERE job_id = ?', [jobId]);
+  await pool.query(
+    `UPDATE prod_schedule_jobs
+        SET worked_min = GREATEST(COALESCE(worked_min, 0) - ?, 0),
+            worked_from = ?,
+            status = IF(? = 0 AND status = 'RUNNING' AND GREATEST(COALESCE(worked_min, 0) - ?, 0) = 0, 'PENDING', status)
+      WHERE id = ?`,
+    [Math.round(Number(log.minutes_worked) || 0), left.n > 0 ? left.first_start : null, left.n, Math.round(Number(log.minutes_worked) || 0), jobId]
+  );
+  return { ok: true };
+};
+
+// Operator of a job in one shift (shiftStart = start of that shift window). operatorId empty -> back to the default.
+const setJobShiftOperator = async (jobId, data = {}) => {
+  const [[job]] = await pool.query('SELECT id FROM prod_schedule_jobs WHERE id = ?', [jobId]);
+  if (!job) throw fail('Job not found', 404);
+  const shiftStart = String(data.shiftStart || '');
+  if (!DATETIME_RE.test(shiftStart)) throw fail('Shift start is required');
+  if (data.operatorId) {
+    await pool.query(
+      `INSERT INTO prod_job_shift_operators (job_id, shift_start, operator_id) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE operator_id = VALUES(operator_id)`,
+      [jobId, `${shiftStart}:00`, Number(data.operatorId)]
+    );
+  } else {
+    await pool.query('DELETE FROM prod_job_shift_operators WHERE job_id = ? AND shift_start = ?', [jobId, `${shiftStart}:00`]);
+  }
+  return { ok: true };
+};
+
+// Clears everything recorded as actual (status, worked time, actual times / operator, shift entries).
+// The job itself and its saved plan (baseline start / end) stay.
+const clearActual = async (jobId) => {
+  const [[job]] = await pool.query('SELECT id FROM prod_schedule_jobs WHERE id = ?', [jobId]);
+  if (!job) throw fail('Job not found', 404);
+  await pool.query('DELETE FROM prod_job_shift_logs WHERE job_id = ?', [jobId]);
+  await pool.query(
+    `UPDATE prod_schedule_jobs
+        SET status = 'PENDING', worked_min = 0, worked_from = NULL, actual_min = NULL,
+            actual_start = NULL, actual_end = NULL, actual_operator_id = NULL
+      WHERE id = ?`,
+    [jobId]
+  );
   return { ok: true };
 };
 
@@ -676,6 +738,9 @@ const setShiftOperator = async (shiftId, data) => {
 module.exports = {
   addDowntimeReason,
   addShiftLog,
+  deleteShiftLog,
+  clearActual,
+  setJobShiftOperator,
   listDowntimeReasons,
   getBoard,
   listWorkOrders,

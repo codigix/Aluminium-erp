@@ -460,17 +460,21 @@ const ProductionScheduling = () => {
   const shiftLogs = useMemo(() => board.shiftLogs || [], [board.shiftLogs]); // shift-by-shift entries of jobs that ran over several shifts
   const jobsAll = board.jobs;
   // A job whose shift was completed carries on from the END of that shift (the next shift), not in the same shift's leftover time
-  const inHouse = useMemo(() => {
-    const windowEnd = (abs) => {
-      for (let d = Math.floor(abs / DAY) - 1; d <= Math.floor(abs / DAY); d += 1) {
-        for (const s of shifts) {
-          const ws = d * DAY + toMin(s.start);
-          const we = d * DAY + shEnd(s);
-          if (abs >= ws && abs < we) return we;
-        }
+  // End of the shift window that contains this minute (0 when it is outside every shift)
+  const shiftWindowOf = (abs) => {
+    for (let d = Math.floor(abs / DAY) - 1; d <= Math.floor(abs / DAY); d += 1) {
+      for (const s of shifts) {
+        const ws = d * DAY + toMin(s.start);
+        const we = d * DAY + shEnd(s);
+        if (abs >= ws && abs < we) return { ws, we, shift: s };
       }
-      return 0;
-    };
+    }
+    return null;
+  };
+  const shiftWindowEnd = (abs) => shiftWindowOf(abs)?.we || 0;
+  const jobShiftOperators = board.jobShiftOperators || []; // operator chosen for a job in one particular shift
+  const inHouse = useMemo(() => {
+    const windowEnd = shiftWindowEnd;
     const resume = {};
     shiftLogs.forEach((l) => {
       const e = windowEnd(absOf(baseDate, l.startAt));
@@ -588,6 +592,29 @@ const ProductionScheduling = () => {
   };
   const defaultOperatorId = (machineId, startAbs) => shiftAt(startAbs)?.operators?.[machineId] ?? null;
   const operatorOf = (j) => (j.status === 'DONE' && j.actualOperatorId) ? j.actualOperatorId : (j.operatorId ?? defaultOperatorId(j.machineId, plan[j.id]?.start ?? winS));
+  // Operator of a job in ONE shift (the one containing minute `abs`): each shift has its own operator.
+  //  - shift entry recorded for that shift -> the operator entered there
+  //  - the shift where the job starts      -> the job's operator
+  //  - any later shift                     -> that shift's own operator of the machine (changing shift A never changes shift B)
+  const isStartShift = (r, abs) => {
+    const first = r.a?.segs?.[0]?.s ?? r.p?.start;
+    return first == null || shiftWindowEnd(first) === shiftWindowEnd(abs);
+  };
+  const segOperator = (r, abs) => {
+    const win = shiftWindowOf(abs);
+    const we = win?.we || 0;
+    const log = shiftLogs.find((l) => l.jobId === r.id && shiftWindowEnd(absOf(baseDate, l.startAt)) === we);
+    if (log && log.operatorId) return log.operatorId;
+    const pick = win && jobShiftOperators.find((o) => o.jobId === r.id && absOf(baseDate, o.shiftStart) === win.ws);
+    if (pick && pick.operatorId) return pick.operatorId;
+    if (isStartShift(r, abs)) return operatorOf(r);
+    return defaultOperatorId(r.machineId, abs);
+  };
+  // Operator of the job in the shift being viewed on the Day plan
+  const viewOperatorOf = (r) => {
+    const sg = (r.a?.segs || r.p?.segs || []).find((g) => g.e > winS && g.s < winE);
+    return segOperator(r, sg ? Math.max(sg.s, winS) : winS);
+  };
 
   const absToDt = (abs) => `${iso(addDays(baseDate, Math.floor(abs / DAY)))} ${hhmm(abs)}`;
 
@@ -712,7 +739,7 @@ const ProductionScheduling = () => {
   const shownMachines = machineFilter === 'ALL' ? machines : machines.filter((m) => String(m.id) === String(machineFilter));
   // Who works this machine in the selected shift: the operators of its jobs, plus the shift's default operator
   const operatorsLabel = (machineId) => {
-    const fromJobs = dayRows.filter((r) => r.machineId === machineId).map((r) => opName(operatorOf(r)));
+    const fromJobs = dayRows.filter((r) => r.machineId === machineId).map((r) => opName(viewOperatorOf(r)));
     const shiftDefault = opName(selShift?.operators?.[machineId]);
     const names = [...new Set([...fromJobs, shiftDefault].filter(Boolean))];
     return names.length ? names.join(', ') : 'No operator assigned';
@@ -1068,7 +1095,7 @@ const ProductionScheduling = () => {
         : [];
     const msg = restore.length
       ? `Remove this urgent job?\n\n${restore.map((h) => h.operation).join(', ')} will go back to its previous time.`
-      : 'Remove this job from the schedule?';
+      : 'Remove this job from the schedule?\n\nThis deletes the whole job, its PLAN as well.\nTo remove only the actual / recorded work and keep the plan, use "Clear actual (keep plan)" instead.';
     if (!window.confirm(msg)) return;
     if (selectedId === id) setSelectedId(null);
     run(
@@ -1113,11 +1140,12 @@ const ProductionScheduling = () => {
     const sAbs = absOf(baseDate, startDt.replace('T', ' '));
     const eAbs = absOf(baseDate, endDt.replace('T', ' '));
     const mins = eAbs > sAbs ? Math.round(workMinBetween(sAbs, eAbs, machineIntervals(shifts, downtimes, r.machineId, 'actual', baseDate))) : 0;
-    const plannedQty = r.planned > 0 ? Number((r.qty * Math.min(mins / r.planned, 1)).toFixed(2)) : 0;
+    // whole pieces: the share of the job quantity for the worked time, rounded (1.95 → 2)
+    const plannedQty = r.planned > 0 ? Math.round(r.qty * Math.min(mins / r.planned, 1)) : 0;
     const dtAuto = Math.round(downtimes.filter((d) => d.machineId === r.machineId).reduce((s, d) => s + Math.max(Math.min(eAbs, absOf(baseDate, d.endAt)) - Math.max(sAbs, absOf(baseDate, d.startAt)), 0), 0));
     return {
       startDt, endDt, sAbs, eAbs, mins,
-      operatorId: sf.op !== undefined ? sf.op : String(operatorOf(r) ?? ''),
+      operatorId: sf.op !== undefined ? sf.op : String(viewOperatorOf(r) ?? ''),
       plannedQty: sf.plannedQty ?? trimNum(plannedQty),
       actualQty: sf.actualQty ?? trimNum(plannedQty),
       downtime: sf.downtime ?? String(dtAuto),
@@ -1284,7 +1312,7 @@ const ProductionScheduling = () => {
           >
             {r.isUrgent && mode === 'actual'
               ? w > 14 ? `⚡ ${hm12(Math.max(sg.s, winS))}–${hm12(Math.min(sg.e, winE))}` : w > 2 ? '⚡' : ''
-              : w > 10 ? `${mode === 'plan' ? 'Plan' : projected ? 'Expected' : 'Actual'} ${hm12(Math.max(sg.s, winS))}–${hm12(Math.min(sg.e, winE))}${mode === 'plan' && w > 24 && opName(operatorOf(r)) ? ` • ${opName(operatorOf(r))}` : ''}` : ''}
+              : w > 10 ? `${mode === 'plan' ? 'Plan' : projected ? 'Expected' : 'Actual'} ${hm12(Math.max(sg.s, winS))}–${hm12(Math.min(sg.e, winE))}${mode === 'plan' && w > 24 && opName(viewOperatorOf(r)) ? ` • ${opName(viewOperatorOf(r))}` : ''}` : ''}
           </div>
         );
       });
@@ -1761,7 +1789,7 @@ const ProductionScheduling = () => {
                                 <i className="inline-block w-2 h-2 rounded-sm mr-1.5 align-middle" style={{ background: colorOf(r) }} />{r.isUrgent && <span className="mr-1 px-1 py-px rounded bg-rose-600 text-white text-[9px] font-bold align-middle">URGENT</span>}{r.status === 'HOLD' && <span className="mr-1 px-1 py-px rounded bg-amber-500 text-white text-[9px] font-bold align-middle">HOLD</span>}{r.operation}
                               </div>
                               <div className="text-[10px] text-slate-500 truncate">{r.qty} × {r.cycleMin}m = {Math.round(r.planned)}m • {STATUS_LABEL[r.status]}{r.delay > 0 ? <span className="text-rose-600"> • +{fmtDur(r.delay)} late</span> : ''}</div>
-                              <div className="text-[10px] text-indigo-600 truncate" title="Operator"><Users size={9} className="inline mr-1 -mt-0.5" />{opName(operatorOf(r)) || <span className="text-slate-400">No operator</span>}</div>
+                              <div className="text-[10px] text-indigo-600 truncate" title="Operator"><Users size={9} className="inline mr-1 -mt-0.5" />{opName(viewOperatorOf(r)) || <span className="text-slate-400">No operator</span>}</div>
                               {urgents.map((u) => (
                                 <div key={u.id} className="text-[10px] text-rose-600 truncate cursor-pointer" onClick={(e) => { e.stopPropagation(); setSelectedId(u.id); }} title={`Urgent job ${u.part} ${u.operation}`}>
                                   ⚡ Urgent: {u.operation} • {u.qty} × {u.cycleMin}m = {Math.round(u.planned)}m • {STATUS_LABEL[u.status]}
@@ -2127,7 +2155,7 @@ const ProductionScheduling = () => {
                       <div className="font-medium text-slate-700">Only this shift done? <span className="font-normal text-slate-400">— job continues in the next shift</span></div>
                       {mine.length > 0 && (
                         <div className="text-[10px] text-slate-600 space-y-0.5">
-                          {mine.map((l) => <div key={l.id}>✓ {stamp(absOf(baseDate, l.startAt))} → {stamp(absOf(baseDate, l.endAt))} · {fmtDur(l.minutes)} · {opName(l.operatorId) || 'Unassigned'}{l.actualQty != null ? ` · ${trimNum(l.actualQty)}/${trimNum(l.plannedQty || 0)} qty` : ''}{l.downtimeMin > 0 ? ` · downtime ${l.downtimeMin}m${l.downtimeReason ? ` (${l.downtimeReason})` : ''}` : ''}{l.extraMin > 0 ? ` · extra ${l.extraMin}m` : ''}</div>)}
+                          {mine.map((l) => <div key={l.id} className="flex items-start gap-1.5"><button className="text-rose-500 hover:text-rose-700 shrink-0" title="Delete this shift entry (the plan stays)" onClick={() => { if (window.confirm('Delete this shift entry? The planned timeline is not changed.')) run(() => api(`/jobs/${sel.id}/shift-log/${l.id}`, { method: 'DELETE' }), 'Shift entry deleted'); }}>✕</button><span>✓ {stamp(absOf(baseDate, l.startAt))} → {stamp(absOf(baseDate, l.endAt))} · {fmtDur(l.minutes)} · {opName(l.operatorId) || 'Unassigned'}{l.actualQty != null ? ` · ${trimNum(l.actualQty)}/${trimNum(l.plannedQty || 0)} qty` : ''}{l.downtimeMin > 0 ? ` · downtime ${l.downtimeMin}m${l.downtimeReason ? ` (${l.downtimeReason})` : ''}` : ''}{l.extraMin > 0 ? ` · extra ${l.extraMin}m` : ''}</span></div>)}
                         </div>
                       )}
                       {part ? (
@@ -2201,27 +2229,46 @@ const ProductionScheduling = () => {
                   </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  <label className="text-[11px] text-slate-500">Operator
-                    <SearchSelect
-                      value={sel.operatorId ?? ''}
-                      onChange={(v) => {
-                        const clash = v ? operatorClash(Number(v), sel.a.start, sel.a.end, [sel.id]) : [];
-                        if (clash.length) {
-                          say('error', `${opName(Number(v))} is busy at this time (${clashText(clash)}). Choose another operator.`);
-                          return;
-                        }
-                        patchJob(sel.id, { operatorId: v ? Number(v) : null });
-                      }}
-                      placeholder="Unassigned"
-                      options={[
-                        { value: '', label: opName(defaultOperatorId(sel.machineId, sel.p.start)) ? `Shift default (${opName(defaultOperatorId(sel.machineId, sel.p.start))})` : 'Unassigned' },
-                        ...operators.map((o) => {
-                          const busy = operatorClash(o.id, sel.a.start, sel.a.end, [sel.id]).length > 0;
-                          return { value: o.id, disabled: busy, label: `${operatorOptionLabel(o, sel.a.start, sel.a.end, [sel.id])}${busy ? ' — not available at this time' : ''}` };
-                        })
-                      ]}
-                    />
-                  </label>
+                  {(() => {
+                    // The operator box works on the shift being viewed: the job's first shift changes the job's own
+                    // operator; a later shift (e.g. Shift B) gets its own operator for this job only.
+                    const sg = (sel.a?.segs || []).find((g) => g.e > winS && g.s < winE);
+                    const abs = sg ? Math.max(sg.s, winS) : sel.a.start;
+                    const win = shiftWindowOf(abs);
+                    const startShift = isStartShift(sel, abs) || !win;
+                    const from = startShift ? sel.a.start : Math.max(sel.a.start, win.ws);
+                    const to = startShift ? sel.a.end : Math.min(sel.a.end, win.we);
+                    const pick = !startShift ? jobShiftOperators.find((o) => o.jobId === sel.id && absOf(baseDate, o.shiftStart) === win.ws) : null;
+                    const defId = startShift ? defaultOperatorId(sel.machineId, sel.p.start) : defaultOperatorId(sel.machineId, abs);
+                    const value = startShift ? (sel.status === 'DONE' && sel.actualOperatorId ? sel.actualOperatorId : sel.operatorId) ?? '' : pick?.operatorId ?? '';
+                    return (
+                      <label className="text-[11px] text-slate-500">Operator <span className="text-indigo-600">· {(win?.shift?.name || selShift?.name || 'this shift')}</span>
+                        <SearchSelect
+                          value={value}
+                          onChange={(v) => {
+                            const clash = v && sel.status !== 'DONE' ? operatorClash(Number(v), from, to, [sel.id]) : [];
+                            if (clash.length) {
+                              say('error', `${opName(Number(v))} is busy at this time (${clashText(clash)}). Choose another operator.`);
+                              return;
+                            }
+                            if (startShift) {
+                              patchJob(sel.id, { operatorId: v ? Number(v) : null, ...(sel.status === 'DONE' ? { actualOperatorId: v ? Number(v) : null } : {}) });
+                            } else {
+                              run(() => api(`/jobs/${sel.id}/shift-operator`, { method: 'PUT', body: { shiftStart: absToDt(win.ws), operatorId: v ? Number(v) : null } }), `Operator set for ${win.shift?.name || 'this shift'}`);
+                            }
+                          }}
+                          placeholder="Unassigned"
+                          options={[
+                            { value: '', label: opName(defId) ? `Shift default (${opName(defId)})` : 'Unassigned' },
+                            ...operators.map((o) => {
+                              const busy = sel.status !== 'DONE' && operatorClash(o.id, from, to, [sel.id]).length > 0;
+                              return { value: o.id, disabled: busy, label: `${operatorOptionLabel(o, from, to, [sel.id])}${busy ? ' — not available at this time' : ''}` };
+                            })
+                          ]}
+                        />
+                      </label>
+                    );
+                  })()}
                   <label className="text-[11px] text-slate-500">Machine
                     <SearchSelect value={sel.machineId} onChange={(v) => patchJob(sel.id, { machineId: Number(v) })} options={machines.map((m) => ({ value: m.id, label: m.name }))} placeholder="Select machine…" />
                   </label>
@@ -2231,7 +2278,21 @@ const ProductionScheduling = () => {
                     <button className={btnGhost} onClick={() => moveJob(sel.id, 'up')} title="Run earlier"><ArrowUp size={13} /></button>
                     <button className={btnGhost} onClick={() => moveJob(sel.id, 'down')} title="Run later"><ArrowDown size={13} /></button>
                   </div>
-                  <button className={`${btnGhost} text-rose-600`} onClick={() => removeJob(sel.id)}><Trash2 size={13} /> Remove</button>
+                  <div className="flex gap-1">
+                    {(sel.status !== 'PENDING' || Number(sel.workedMin) > 0 || shiftLogs.some((l) => l.jobId === sel.id)) && (
+                      <button
+                        className={`${btnGhost} text-amber-700 border-amber-300 hover:bg-amber-50`}
+                        title="Remove the recorded / actual work and shift entries. The planned timeline stays."
+                        onClick={() => {
+                          if (!window.confirm('Clear the actual work of this job (status, recorded shifts, actual times)?\nThe planned timeline stays as it is.')) return;
+                          run(() => api(`/jobs/${sel.id}/clear-actual`, { method: 'POST' }), 'Actual cleared — the plan is unchanged');
+                        }}
+                      >
+                        Clear actual (keep plan)
+                      </button>
+                    )}
+                    <button className={`${btnGhost} text-rose-600`} onClick={() => removeJob(sel.id)} title="Deletes the whole job including its plan"><Trash2 size={13} /> Remove</button>
+                  </div>
                 </div>
               </div>
             </div>

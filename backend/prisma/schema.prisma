@@ -3448,6 +3448,16 @@ model prod_downtime_reasons {
   created_at DateTime? @default(now()) @db.Timestamp(0)
 }
 
+model prod_job_shift_operators {
+  id          Int       @id @default(autoincrement())
+  job_id      Int
+  shift_start DateTime  @db.DateTime(0)
+  operator_id Int?
+  created_at  DateTime? @default(now()) @db.Timestamp(0)
+
+  @@unique([job_id, shift_start], map: "uq_prod_job_shift_operators")
+}
+
 model prod_job_shift_logs {
   id             Int       @id @default(autoincrement())
   job_id         Int
