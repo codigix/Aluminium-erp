@@ -70,7 +70,14 @@ const ProductionPerformance = ({ rows, downtimes, shifts, machines, operators, b
   const rangeText = days === 1 ? dateText(baseDate, toDay) : `${dateText(baseDate, fromDay)} – ${dateText(baseDate, toDay)}`;
   const maxCause = Math.max(1, ...perf.topOperators.map((o) => o.delay + o.extra), ...perf.topMachines.map((m) => m.delay + m.dtBreak));
   const maxReason = Math.max(1, ...perf.reasons.map((r) => r.min));
-  const noData = t.jobs === 0 && t.dtSched + t.dtBreak === 0;
+  const noData = t.jobs === 0 && t.parts === 0 && t.actual === 0 && t.dtSched + t.dtBreak === 0;
+  // finished jobs, plus shifts worked on a job that continues in the next shift
+  const jobsCell = (r) => (
+    <>
+      {r.jobs}
+      {r.parts > 0 && <span className="ml-1 text-[10px] text-indigo-600 whitespace-nowrap">+{r.parts} shift part{r.parts > 1 ? 's' : ''}</span>}
+    </>
+  );
 
   return (
     <div className="space-y-4">
@@ -102,7 +109,7 @@ const ProductionPerformance = ({ rows, downtimes, shifts, machines, operators, b
 
       {noData && (
         <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-lg px-4 py-3">
-          No finished jobs with saved times in this period. Jobs marked <b>Done</b> now save their real start, end and operator; they appear here.
+          No work recorded in this period. Jobs marked <b>Done</b> and shifts saved with <b>Complete this shift</b> appear here.
         </div>
       )}
 
@@ -120,7 +127,7 @@ const ProductionPerformance = ({ rows, downtimes, shifts, machines, operators, b
                 <tr key={`${r.operatorId}-${r.shiftId}`} className="border-b border-slate-100">
                   <td className="py-2 pr-3 font-medium text-slate-800 whitespace-nowrap"><Users size={12} className="inline mr-1 text-slate-400" />{r.name}</td>
                   <td className="py-2 pr-3 whitespace-nowrap text-slate-600">{r.shiftName}</td>
-                  <td className="py-2 pr-3">{r.jobs}</td>
+                  <td className="py-2 pr-3">{jobsCell(r)}</td>
                   <td className="py-2 pr-3">{r.qty}</td>
                   <td className="py-2 pr-3 whitespace-nowrap">{fmtDur(r.planned)}</td>
                   <td className="py-2 pr-3 whitespace-nowrap">{fmtDur(r.actual)}</td>
@@ -156,7 +163,7 @@ const ProductionPerformance = ({ rows, downtimes, shifts, machines, operators, b
                 <tr key={`${r.machineId}-${r.shiftId}`} className="border-b border-slate-100">
                   <td className="py-2 pr-3 font-medium text-slate-800 whitespace-nowrap"><Cog size={12} className="inline mr-1 text-slate-400" />{r.name}</td>
                   <td className="py-2 pr-3 whitespace-nowrap text-slate-600">{r.shiftName}</td>
-                  <td className="py-2 pr-3">{r.jobs}</td>
+                  <td className="py-2 pr-3">{jobsCell(r)}</td>
                   <td className="py-2 pr-3 whitespace-nowrap">{fmtDur(r.planned)}</td>
                   <td className="py-2 pr-3 whitespace-nowrap">{fmtDur(r.actual)}</td>
                   <td className="py-2 pr-3"><Eff v={r.eff} /></td>

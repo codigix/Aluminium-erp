@@ -37,9 +37,10 @@ const absOf = (baseDate, dt) => {
 };
 const overlap = (s1, e1, s2, e2) => Math.max(Math.min(e1, e2) - Math.max(s1, s2), 0);
 
-const blank = () => ({ jobs: 0, qty: 0, planned: 0, actual: 0, extra: 0, saved: 0, late: 0, delay: 0, lateStart: 0, dtSched: 0, dtBreak: 0 });
+const blank = () => ({ jobs: 0, parts: 0, qty: 0, planned: 0, actual: 0, extra: 0, saved: 0, late: 0, delay: 0, lateStart: 0, dtSched: 0, dtBreak: 0 });
 const addJob = (t, j) => {
   t.jobs += j.jobs ?? 1;
+  t.parts += j.parts || 0; // shifts worked on a job that is not finished in that shift
   t.qty += j.qty;
   t.planned += j.planned;
   t.actual += j.actual;
@@ -102,6 +103,7 @@ export const buildPerformance = ({ rows, downtimes, shifts, machines, operators,
       const isLast = done && i === lastIdx;
       const j = {
         jobs: isLast ? 1 : 0,
+        parts: isLast ? 0 : 1,
         // quantity entered for the shift when there is one, otherwise the whole quantity counts on the last shift
         qty: l.actualQty != null ? l.actualQty : isLast ? Number(r.qty) || 0 : 0,
         planned: plannedShare,
@@ -186,8 +188,10 @@ export const buildPerformance = ({ rows, downtimes, shifts, machines, operators,
   }
 
   const byDelay = (a, b) => b.delay - a.delay || (a.eff ?? 999) - (b.eff ?? 999);
-  const operatorRows = [...opMap.values()].map(finish).filter((r) => r.jobs > 0 || r.dtSched + r.dtBreak > 0).sort(byDelay);
-  const machineRows = [...mcMap.values()].map(finish).filter((r) => r.jobs > 0 || r.dtSched + r.dtBreak > 0).sort(byDelay);
+  // a row shows when it has finished jobs, shift work on a job still running, or downtime
+  const hasData = (r) => r.jobs > 0 || r.parts > 0 || r.actual > 0 || r.dtSched + r.dtBreak > 0;
+  const operatorRows = [...opMap.values()].map(finish).filter(hasData).sort(byDelay);
+  const machineRows = [...mcMap.values()].map(finish).filter(hasData).sort(byDelay);
   const topOperators = [...opAll.values()].map(finish).filter((r) => r.delay > 0 || r.extra > 0).sort((a, b) => b.delay + b.extra - (a.delay + a.extra)).slice(0, 5);
   const topMachines = [...mcAll.values()].map(finish).filter((r) => r.delay > 0 || r.extra > 0 || r.dtBreak > 0).sort((a, b) => b.delay + b.dtBreak - (a.delay + a.dtBreak)).slice(0, 5);
   const reasons = [...reasonMin.entries()].map(([reason, min]) => ({ reason, min })).sort((a, b) => b.min - a.min);

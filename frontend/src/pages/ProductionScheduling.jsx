@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   ChevronDown, Search,
   CalendarClock, ChevronLeft, ChevronRight, Clock, Gauge, AlertTriangle, CheckCircle2, Plus, Trash2,
-  ArrowUp, ArrowDown, Truck, Wrench, Users, BarChart3, Timer, Activity, Play, Check, X, RefreshCw, Sun, Moon, ClipboardList
+  ArrowUp, ArrowDown, Truck, Wrench, Users, BarChart3, Timer, Activity, Play, Check, X, RefreshCw, Sun, Moon, ClipboardList, Settings
 } from 'lucide-react';
 import ProductionPerformance from './ProductionPerformance';
 
@@ -228,6 +228,36 @@ const inputCls = 'h-8 px-2 text-xs border border-slate-200 rounded-md bg-white f
 const btnPrimary = 'h-8 px-3 text-xs rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 flex items-center justify-center gap-1';
 const btnGhost = 'h-8 px-2.5 text-xs rounded-md border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center gap-1';
 
+// Minutes box: type 0–59 (saved when you leave the box or press Enter); arrow keys step by 1
+const MinuteInput = ({ value, onChange }) => {
+  const [draft, setDraft] = useState(null);
+  const commit = () => {
+    if (draft === null) return;
+    const n = Math.min(Math.max(Number(draft) || 0, 0), 59);
+    setDraft(null);
+    onChange(n);
+  };
+  const step = (d) => onChange((Number(value) + d + 60) % 60);
+  return (
+    <input
+      type="text"
+      inputMode="numeric"
+      maxLength={2}
+      title="Minutes (00–59)"
+      className={`${inputCls} w-11 text-center`}
+      value={draft ?? String(value).padStart(2, '0')}
+      onFocus={(e) => e.target.select()}
+      onChange={(e) => setDraft(e.target.value.replace(/\D/g, '').slice(0, 2))}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') { e.preventDefault(); commit(); }
+        if (e.key === 'ArrowUp') { e.preventDefault(); setDraft(null); step(1); }
+        if (e.key === 'ArrowDown') { e.preventDefault(); setDraft(null); step(-1); }
+      }}
+    />
+  );
+};
+
 // 12-hour time picker (hour, minute, AM/PM): value and onChange use 'HH:MM' (24-hour) like a time input
 const Time12 = ({ value, onChange, className = '' }) => {
   const [h = '08', m = '00'] = String(value || '08:00').split(':');
@@ -245,9 +275,8 @@ const Time12 = ({ value, onChange, className = '' }) => {
         {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{String(n).padStart(2, '0')}</option>)}
       </select>
       <span className="text-slate-400">:</span>
-      <select className={sel} value={Number(m)} onChange={(e) => emit(h12, e.target.value, pm)}>
-        {Array.from({ length: 60 }, (_, i) => i).map((n) => <option key={n} value={n}>{String(n).padStart(2, '0')}</option>)}
-      </select>
+      {/* minutes: type them (00–59) instead of a long 60-item list */}
+      <MinuteInput value={m} onChange={(nm) => emit(h12, nm, pm)} />
       <select className={sel} value={pm ? 'PM' : 'AM'} onChange={(e) => emit(h12, m, e.target.value === 'PM')}>
         <option value="AM">AM</option>
         <option value="PM">PM</option>
@@ -454,6 +483,7 @@ const ProductionScheduling = () => {
   const [finishAt, setFinishAt] = useState('');
   const [actualInput, setActualInput] = useState('');
   const [shiftDraft, setShiftDraft] = useState({});
+  const [perfMachineId, setPerfMachineId] = useState(null); // machine whose shift-wise operator details are open
 
   const { machines, operators, shifts, downtimes } = board;
   const downtimeReasons = board.downtimeReasons || []; // reasons come from the database
@@ -1159,7 +1189,6 @@ const ProductionScheduling = () => {
     const f = shiftForm(r);
     if (!f) return;
     if (f.eAbs <= f.sAbs || f.mins <= 0) { say('error', 'Shift end must be after its start and include working time'); return; }
-    if (Number(f.actualQty) < 0 || Number(f.downtime) < 0 || Number(f.extra) < 0) { say('error', 'Quantity and minutes cannot be negative'); return; }
     run(async () => {
       await api(`/jobs/${r.id}/shift-log`, {
         method: 'POST',
@@ -1169,11 +1198,6 @@ const ProductionScheduling = () => {
           shiftId: shiftAt(f.sAbs)?.id || selShift?.id || null,
           startAt: f.startDt.replace('T', ' '),
           endAt: f.endDt.replace('T', ' '),
-          plannedQty: Number(f.plannedQty) || 0,
-          actualQty: Number(f.actualQty) || 0,
-          downtimeMin: Math.round(Number(f.downtime) || 0),
-          extraMin: Math.round(Number(f.extra) || 0),
-          downtimeReason: f.reason || null,
           note: f.remarks
         }
       });
@@ -1758,7 +1782,7 @@ const ProductionScheduling = () => {
                 <div key={m.id} className="mt-3 border border-slate-200 rounded-lg overflow-hidden">
                   <div className="flex items-center justify-between bg-slate-50 px-3 py-1.5 border-b border-slate-200">
                     <span className="text-xs font-semibold text-slate-800">{m.name} <span className="font-normal text-slate-400">• {m.type}</span></span>
-                    <span className="flex items-center gap-3"><span className="text-[10px] text-slate-500"><Users size={10} className="inline mr-1" />{operatorsLabel(m.id)}</span><button className="h-6 px-2 flex items-center gap-0.5 text-[11px] rounded border border-indigo-200 bg-white text-indigo-600 hover:bg-indigo-50" onClick={() => openPlan(m.id)} title={`Plan a job on ${m.name}`}><Plus size={11} /> Plan</button></span>
+                    <span className="flex items-center gap-3"><span className="text-[10px] text-slate-500"><Users size={10} className="inline mr-1" />{operatorsLabel(m.id)}</span><button className="h-6 px-2 flex items-center gap-0.5 text-[11px] rounded border border-indigo-200 bg-white text-indigo-600 hover:bg-indigo-50" onClick={() => openPlan(m.id)} title={`Plan a job on ${m.name}`}><Plus size={11} /> Plan</button><button className="h-6 w-6 flex items-center justify-center rounded border border-slate-200 bg-white text-slate-500 hover:text-indigo-600 hover:border-indigo-200 hover:bg-indigo-50" onClick={() => setPerfMachineId(m.id)} title={`Shift-wise operator details on ${m.name}`}><Settings size={12} /></button></span>
                   </div>
                   {!dayRows.some((r) => r.machineId === m.id) && (
                     <div className="grid" style={GANTT_COLS}>
@@ -2104,6 +2128,127 @@ const ProductionScheduling = () => {
           </div>
         </div>
       )}
+      {/* Machine settings: shift-wise operator details of one machine for the day being viewed */}
+      {perfMachineId != null && (() => {
+        const m = machines.find((x) => x.id === perfMachineId);
+        const mRows = rows.filter((r) => r.machineId === perfMachineId);
+        // Every piece of work on this machine that belongs to a shift of this day (a night shift belongs to the day it starts,
+        // even when the job ends after midnight): one line per recorded shift, or per finished job without shift entries.
+        const dayS = dayIdx * DAY;
+        const inDay = (s) => { const w = shiftWindowOf(s); return w && w.ws >= dayS && w.ws < dayS + DAY ? w : null; };
+        const work = [];
+        mRows.forEach((r) => {
+          const logs = shiftLogs.filter((l) => l.jobId === r.id);
+          if (logs.length) {
+            const done = r.status === 'DONE';
+            const logged = logs.reduce((t, l) => t + l.minutes, 0) || 1;
+            const ratio = done ? (r.planned || 0) / logged : Math.min(1, (r.planned || 0) / logged);
+            logs.forEach((l, i) => {
+              const s = absOf(baseDate, l.startAt);
+              const w = inDay(s);
+              if (!w) return;
+              const last = done && i === logs.length - 1;
+              work.push({ key: `l${l.id}`, r, s, e: absOf(baseDate, l.endAt), mins: l.minutes, planned: l.minutes * ratio, opId: l.operatorId, shift: shifts.find((x) => x.id === l.shiftId) || w.shift, qty: last ? Number(r.qty) || 0 : 0, done: last });
+            });
+          } else if (r.status === 'DONE' && r.actualStart && r.actualEnd) {
+            const s = absOf(baseDate, r.actualStart);
+            const w = inDay(s);
+            if (!w) return;
+            const e = absOf(baseDate, r.actualEnd);
+            work.push({ key: `j${r.id}`, r, s, e, mins: r.actualMin != null ? Number(r.actualMin) : e - s, planned: r.planned || 0, opId: operatorOf(r), shift: w.shift, qty: Number(r.qty) || 0, done: true });
+          }
+        });
+        work.sort((a, b) => a.s - b.s);
+        // summary: one row per operator per shift
+        const groups = new Map();
+        work.forEach((w) => {
+          const k = `${w.opId || 0}|${w.shift?.id || 0}`;
+          if (!groups.has(k)) groups.set(k, { k, name: opName(w.opId) || 'Unassigned', shiftName: w.shift?.name || '—', jobs: 0, parts: 0, qty: 0, planned: 0, actual: 0, extra: 0 });
+          const g = groups.get(k);
+          g.jobs += w.done ? 1 : 0;
+          g.parts += w.done ? 0 : 1;
+          g.qty += w.qty;
+          g.planned += w.planned;
+          g.actual += w.mins;
+          g.extra += Math.max(w.mins - w.planned, 0);
+        });
+        const summary = [...groups.values()].map((g) => ({ ...g, eff: g.actual > 0 ? (g.planned / g.actual) * 100 : null }));
+        // machine downtime in each shift of this day
+        const dtByShift = shifts.map((sh) => {
+          const ws = dayS + toMin(sh.start);
+          const we = Math.min(dayS + shEnd(sh), nowAbs);
+          const min = we > ws ? downtimes.filter((d) => d.machineId === perfMachineId).reduce((t, d) => t + Math.max(Math.min(we, absOf(baseDate, d.endAt)) - Math.max(ws, absOf(baseDate, d.startAt)), 0), 0) : 0;
+          return { name: sh.name, min };
+        });
+        const effTone = (v) => (v == null ? 'text-slate-400' : v >= 100 ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : v >= 85 ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-rose-50 text-rose-700 border-rose-200');
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" onClick={() => setPerfMachineId(null)}>
+            <div className="bg-white rounded-xl shadow-2xl w-full max-w-3xl max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-start justify-between gap-3 px-5 py-3 border-b border-slate-100">
+                <div>
+                  <div className="text-sm font-semibold text-slate-800 flex items-center gap-1.5"><Settings size={14} className="text-indigo-600" /> {m?.name || 'Machine'}</div>
+                  <div className="text-[11px] text-slate-500">Shift-wise operator details • {dateLabel(baseDate, dayIdx)}</div>
+                </div>
+                <button className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100" onClick={() => setPerfMachineId(null)} title="Close"><X size={18} /></button>
+              </div>
+              <div className="p-5">
+                <div className="text-[11px] font-semibold text-slate-700 mb-1">Operators by shift</div>
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-slate-500 border-b border-slate-200">
+                      {['Operator', 'Shift', 'Jobs', 'Qty', 'Planned', 'Actual', 'Efficiency', 'Extra time'].map((h) => <th key={h} className="py-2 pr-3 font-medium whitespace-nowrap">{h}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {summary.map((r) => (
+                      <tr key={r.k} className="border-b border-slate-100">
+                        <td className="py-2 pr-3 font-medium text-slate-800 whitespace-nowrap"><Users size={12} className="inline mr-1 text-slate-400" />{r.name}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap text-slate-600">{r.shiftName}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{r.jobs}{r.parts > 0 && <span className="ml-1 text-[10px] text-indigo-600">+{r.parts} shift part{r.parts > 1 ? 's' : ''}</span>}</td>
+                        <td className="py-2 pr-3">{r.qty}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{fmtDur(r.planned)}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{fmtDur(r.actual)}</td>
+                        <td className="py-2 pr-3">{r.eff == null ? <span className="text-slate-300">—</span> : <span className={`px-1.5 py-0.5 rounded border font-semibold ${effTone(r.eff)}`}>{r.eff.toFixed(0)}%</span>}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{r.extra > 0.5 ? <span className="text-amber-700">{fmtDur(r.extra)}</span> : <span className="text-slate-300">—</span>}</td>
+                      </tr>
+                    ))}
+                    {!summary.length && <tr><td colSpan={8} className="py-6 text-center text-slate-400">No work recorded on this machine for this day</td></tr>}
+                  </tbody>
+                </table>
+
+                <div className="text-[11px] font-semibold text-slate-700 mt-5 mb-1">Work done — which part, by whom</div>
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-slate-500 border-b border-slate-200">
+                      {['Part / operation', 'Operator', 'Shift', 'Time', 'Worked', 'Qty', 'Status'].map((h) => <th key={h} className="py-2 pr-3 font-medium whitespace-nowrap">{h}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {work.map((w) => (
+                      <tr key={w.key} className="border-b border-slate-100 cursor-pointer hover:bg-slate-50" onClick={() => { setPerfMachineId(null); setSelectedId(w.r.id); }} title="Open this job">
+                        <td className="py-2 pr-3">
+                          <i className="inline-block w-2 h-2 rounded-sm mr-1.5" style={{ background: colorOf(w.r) }} />
+                          <b className="text-slate-800">{w.r.part}</b> <span className="text-slate-500">{w.r.operation}</span>
+                          {(w.r.woNumber || w.r.partName) && <div className="text-[10px] text-slate-400 ml-3.5">{[w.r.woNumber, w.r.partName].filter(Boolean).join(' • ')}</div>}
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{opName(w.opId) || <span className="text-slate-400">Unassigned</span>}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap text-slate-600">{w.shift?.name || '—'}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{stamp(w.s)} → {stamp(w.e)}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{fmtDur(w.mins)}</td>
+                        <td className="py-2 pr-3">{w.qty || <span className="text-slate-300">—</span>}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{w.done ? <span className="px-1.5 py-0.5 rounded border bg-emerald-50 text-emerald-700 border-emerald-200">Done</span> : <span className="px-1.5 py-0.5 rounded border bg-indigo-50 text-indigo-700 border-indigo-200">Shift part</span>}</td>
+                      </tr>
+                    ))}
+                    {!work.length && <tr><td colSpan={7} className="py-4 text-center text-slate-400">—</td></tr>}
+                  </tbody>
+                </table>
+                <div className="mt-3 text-[11px] text-slate-500">Machine downtime: {dtByShift.map((d) => `${d.name} ${fmtDur(d.min)}`).join(' • ')}</div>
+                <div className="mt-3 text-[10px] text-slate-400">Counts jobs marked Done and shifts saved with "Complete this shift" on this machine. The Performance tab shows all machines and longer periods.</div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {/* Job popup: opens when a job is clicked, closes with X, Esc or a click outside */}
       {sel && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" onClick={closeJob}>
@@ -2162,8 +2307,6 @@ const ProductionScheduling = () => {
                         (() => {
                           const f = shiftForm(sel);
                           const lab = 'text-[11px] text-slate-500';
-                          const num = `${inputCls} block w-full mt-1`;
-                          const dtLive = Number(f.downtime) || 0;
                           return (
                             <>
                               <div className="text-[11px] text-slate-600">{selShift?.name} · <b>{fmtDur(f.mins)}</b> of work between the start and end below</div>
@@ -2178,17 +2321,7 @@ const ProductionScheduling = () => {
                               <div className="grid grid-cols-2 gap-2">
                                 <div className={lab}>Shift start time<div className="mt-1"><DateTime12 value={f.startDt} onChange={(v) => setF({ start: v })} /></div></div>
                                 <div className={lab}>Shift end time<div className="mt-1"><DateTime12 value={f.endDt} onChange={(v) => setF({ end: v })} /></div></div>
-                                <label className={lab}>Planned production quantity<input type="number" min="0" step="any" className={num} value={f.plannedQty} onChange={(e) => setF({ plannedQty: e.target.value })} /></label>
-                                <label className={lab}>Actual completed quantity<input type="number" min="0" step="any" className={num} value={f.actualQty} onChange={(e) => setF({ actualQty: e.target.value })} /></label>
-                                <label className={lab}>Downtime (minutes)<input type="number" min="0" className={num} value={f.downtime} onChange={(e) => setF({ downtime: e.target.value })} /></label>
-                                <label className={lab}>Extra time (minutes)<input type="number" min="0" className={num} value={f.extra} onChange={(e) => setF({ extra: e.target.value })} /></label>
                               </div>
-                              <label className={`${lab} block`}>Downtime reason{dtLive > 0 ? '' : ' (only needed when there is downtime)'}
-                                <select className={num} value={f.reason} onChange={(e) => setF({ reason: e.target.value })}>
-                                  <option value="">{dtLive > 0 ? 'Select reason…' : '— none —'}</option>
-                                  {downtimeReasons.map((r) => <option key={r} value={r}>{r}</option>)}
-                                </select>
-                              </label>
                               <label className={`${lab} block`}>Remarks
                                 <textarea className={`${inputCls} block w-full mt-1 h-14 py-1.5`} placeholder="Notes for the next shift (optional)" value={f.remarks} onChange={(e) => setF({ remarks: e.target.value })} />
                               </label>
