@@ -3711,6 +3711,39 @@ const ensureProductionSchedulingTables = async () => {
         ('Tool Breakage', 1), ('Machine Breakdown', 2), ('No Operator', 3), ('Power Failure', 4),
         ('Material Shortage', 5), ('Maintenance', 6), ('Setting / Calibration', 7)`
     );
+    // Mirrors prisma/migrations/20261203150000_production_job_shift_logs
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS prod_job_shift_logs (
+        id INT NOT NULL AUTO_INCREMENT,
+        job_id INT NOT NULL,
+        workstation_id INT NULL,
+        operator_id INT NULL,
+        shift_id INT NULL,
+        start_at DATETIME NOT NULL,
+        end_at DATETIME NOT NULL,
+        minutes_worked DECIMAL(10,2) NOT NULL DEFAULT 0,
+        note VARCHAR(255) NULL,
+        created_by INT NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY idx_prod_job_shift_logs_job (job_id),
+        KEY idx_prod_job_shift_logs_start (start_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    // Mirrors prisma/migrations/20261203160000_production_job_shift_log_details
+    for (const [col, ddl] of [
+      ['planned_qty', 'DECIMAL(12,2) NULL'],
+      ['actual_qty', 'DECIMAL(12,2) NULL'],
+      ['downtime_min', 'INT NOT NULL DEFAULT 0'],
+      ['extra_min', 'INT NOT NULL DEFAULT 0'],
+      ['downtime_reason', 'VARCHAR(150) NULL']
+    ]) {
+      const [has] = await connection.query(
+        `SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'prod_job_shift_logs' AND COLUMN_NAME = ?`,
+        [col]
+      );
+      if (has.length === 0) await connection.query(`ALTER TABLE prod_job_shift_logs ADD COLUMN ${col} ${ddl}`);
+    }
     await connection.query(`
       CREATE TABLE IF NOT EXISTS prod_machine_downtime (
         id INT NOT NULL AUTO_INCREMENT,

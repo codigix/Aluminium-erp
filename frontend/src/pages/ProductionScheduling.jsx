@@ -5,6 +5,7 @@ import {
   CalendarClock, ChevronLeft, ChevronRight, Clock, Gauge, AlertTriangle, CheckCircle2, Plus, Trash2,
   ArrowUp, ArrowDown, Truck, Wrench, Users, BarChart3, Timer, Activity, Play, Check, X, RefreshCw, Sun, Moon, ClipboardList
 } from 'lucide-react';
+import ProductionPerformance from './ProductionPerformance';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000');
 
@@ -53,6 +54,14 @@ const hhmm = (abs) => {
   const m = ((abs % DAY) + DAY) % DAY;
   return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 };
+// 12-hour clock for display (8:00 AM, 5:20 PM). Saved values and inputs keep using hhmm (24-hour).
+const hm12 = (abs) => {
+  const m = ((abs % DAY) + DAY) % DAY;
+  const h = Math.floor(m / 60);
+  return `${h % 12 || 12}:${String(m % 60).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+};
+const t12 = (t) => hm12(toMin(t)); // 'HH:MM' text -> 12-hour text
+const dt12 = (s) => (s ? `${s.slice(5, 10)} ${t12(s.slice(11, 16))}` : ''); // 'YYYY-MM-DD HH:MM' -> 'MM-DD 8:00 AM'
 const fmtDur = (min) => {
   const v = Math.round(min);
   if (v < 60) return `${v}m`;
@@ -69,7 +78,7 @@ const addDays = (isoDate, n) => {
 const dateLabel = (isoDate, n, long = true) =>
   addDays(isoDate, n).toLocaleDateString('en-GB', long ? { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' } : { weekday: 'short', day: '2-digit', month: 'short' });
 const dayDiff = (a, b) => Math.round((new Date(`${b}T00:00:00`) - new Date(`${a}T00:00:00`)) / 86400000);
-const stamp = (abs) => (abs >= DAY ? `D${Math.floor(abs / DAY) + 1} ${hhmm(abs)}` : hhmm(abs));
+const stamp = (abs) => (abs >= DAY ? `D${Math.floor(abs / DAY) + 1} ${hm12(abs)}` : hm12(abs));
 const hourLabel = (t) => {
   const h = Math.floor(t / 60) % 24;
   return `${h % 12 || 12}${h < 12 ? 'a' : 'p'}`;
@@ -187,7 +196,7 @@ const runSchedule = (jobs, machines, shifts, downtimes, mode, baseDate, nowAbs =
         const worked = mode === 'actual' && j.workedFrom ? Math.min(Number(j.workedMin || 0), total) : 0;
         if (worked > 0) {
           const first = place(absOf(baseDate, j.workedFrom), worked, intervals);
-          const from = Math.max(cur, first.end, j.status === 'HOLD' ? nowAbs : 0);
+          const from = Math.max(cur, first.end, j.status === 'HOLD' ? nowAbs : 0, j.resumeAfter || 0);
           const rest = total - worked > 0 ? place(from, total - worked, intervals) : { segs: [], end: first.end };
           const end = rest.segs.length ? rest.end : first.end;
           result[j.id] = { segs: [...first.segs, ...rest.segs], start: first.start, end, dur: total, workedN: first.segs.length };
@@ -218,6 +227,45 @@ const STATUS_STYLE = {
 const inputCls = 'h-8 px-2 text-xs border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-indigo-200 focus:border-indigo-400 disabled:bg-slate-50 disabled:text-slate-400';
 const btnPrimary = 'h-8 px-3 text-xs rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 flex items-center justify-center gap-1';
 const btnGhost = 'h-8 px-2.5 text-xs rounded-md border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center gap-1';
+
+// 12-hour time picker (hour, minute, AM/PM): value and onChange use 'HH:MM' (24-hour) like a time input
+const Time12 = ({ value, onChange, className = '' }) => {
+  const [h = '08', m = '00'] = String(value || '08:00').split(':');
+  const h24 = Number(h) || 0;
+  const pm = h24 >= 12;
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  const emit = (nh12, nm, npm) => {
+    const hh = (Number(nh12) % 12) + (npm ? 12 : 0);
+    onChange(`${String(hh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`);
+  };
+  const sel = `${inputCls} px-1`;
+  return (
+    <span className={`inline-flex items-center gap-1 ${className}`}>
+      <select className={sel} value={h12} onChange={(e) => emit(e.target.value, m, pm)}>
+        {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{String(n).padStart(2, '0')}</option>)}
+      </select>
+      <span className="text-slate-400">:</span>
+      <select className={sel} value={Number(m)} onChange={(e) => emit(h12, e.target.value, pm)}>
+        {Array.from({ length: 60 }, (_, i) => i).map((n) => <option key={n} value={n}>{String(n).padStart(2, '0')}</option>)}
+      </select>
+      <select className={sel} value={pm ? 'PM' : 'AM'} onChange={(e) => emit(h12, m, e.target.value === 'PM')}>
+        <option value="AM">AM</option>
+        <option value="PM">PM</option>
+      </select>
+    </span>
+  );
+};
+
+// Date + 12-hour time: value and onChange use 'YYYY-MM-DDTHH:MM' like a datetime-local input
+const DateTime12 = ({ value, onChange }) => {
+  const [d = '', t = '08:00'] = String(value || '').split('T');
+  return (
+    <span className="flex items-center gap-1.5 flex-wrap">
+      <input type="date" className={inputCls} value={d} onChange={(e) => e.target.value && onChange(`${e.target.value}T${t || '08:00'}`)} />
+      <Time12 value={t} onChange={(nt) => d && onChange(`${d}T${nt}`)} />
+    </span>
+  );
+};
 
 // Searchable dropdown: click, type to filter, arrows + Enter or click to pick.
 // options: [{ value, label, group? }]; onChange gets the picked value as a string.
@@ -409,8 +457,27 @@ const ProductionScheduling = () => {
 
   const { machines, operators, shifts, downtimes } = board;
   const downtimeReasons = board.downtimeReasons || []; // reasons come from the database
+  const shiftLogs = useMemo(() => board.shiftLogs || [], [board.shiftLogs]); // shift-by-shift entries of jobs that ran over several shifts
   const jobsAll = board.jobs;
-  const inHouse = useMemo(() => jobsAll.filter((j) => j.executionType !== 'OUTSOURCE'), [jobsAll]);
+  // A job whose shift was completed carries on from the END of that shift (the next shift), not in the same shift's leftover time
+  const inHouse = useMemo(() => {
+    const windowEnd = (abs) => {
+      for (let d = Math.floor(abs / DAY) - 1; d <= Math.floor(abs / DAY); d += 1) {
+        for (const s of shifts) {
+          const ws = d * DAY + toMin(s.start);
+          const we = d * DAY + shEnd(s);
+          if (abs >= ws && abs < we) return we;
+        }
+      }
+      return 0;
+    };
+    const resume = {};
+    shiftLogs.forEach((l) => {
+      const e = windowEnd(absOf(baseDate, l.startAt));
+      if (e > (resume[l.jobId] || 0)) resume[l.jobId] = e;
+    });
+    return jobsAll.filter((j) => j.executionType !== 'OUTSOURCE').map((j) => (resume[j.id] && j.status !== 'DONE' ? { ...j, resumeAfter: resume[j.id] } : j));
+  }, [jobsAll, shiftLogs, shifts, baseDate]);
   const outsourced = useMemo(() => jobsAll.filter((j) => j.executionType === 'OUTSOURCE'), [jobsAll]);
 
   const say = (type, text) => {
@@ -729,7 +796,7 @@ const ProductionScheduling = () => {
   }, [urgentCtx, rows, startFixed, nowAbs, shifts, downtimes, baseDate]);
   const toInputDt = (abs) => `${iso(addDays(baseDate, Math.floor(abs / DAY)))}T${hhmm(abs)}`;
   const dtLabel = (abs) =>
-    `${addDays(baseDate, Math.floor(abs / DAY)).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}, ${hhmm(abs)}`;
+    `${addDays(baseDate, Math.floor(abs / DAY)).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}, ${hm12(abs)}`;
   const durHM = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(Math.round(min % 60)).padStart(2, '0')}`;
 
   // Preview = what will really happen (expected times). For an urgent job the running job is put on hold first
@@ -793,7 +860,7 @@ const ProductionScheduling = () => {
   // An operator cannot work two jobs at the same time: jobs of theirs that overlap the given time window
   const operatorClash = (opId, winStart, winEnd, excludeIds = []) =>
     opId == null || opId === '' || winStart == null ? [] : clashesWith(operatorLoad(Number(opId), excludeIds), winStart, winEnd) || [];
-  const clashText = (list) => list.map((r) => `${machineName(r.machineId)} ${hhmm(r.a.start)}–${hhmm(r.a.end)}`).join(', ');
+  const clashText = (list) => list.map((r) => `${machineName(r.machineId)} ${hm12(r.a.start)}–${hm12(r.a.end)}`).join(', ');
   // New job: the held job (urgent case) is paused by this job, so it does not count against its own operator
   const planExclude = urgentCtx ? [urgentCtx.heldId] : [];
   const planClashes = rowsEff.map((_, i) => ({ opId: rowOperatorId(i), list: operatorClash(rowOperatorId(i), jobPreviews[i]?.start, jobPreviews[i]?.end, planExclude) }));
@@ -906,6 +973,7 @@ const ProductionScheduling = () => {
     setSelectedId(null);
     setFinishAt('');
     setActualInput('');
+    setSf({});
   };
   useEffect(() => {
     if (!selectedId) return undefined;
@@ -918,6 +986,20 @@ const ProductionScheduling = () => {
   }, [selectedId]);
   const patchJob = (id, body, okText) =>
     run(async () => {
+      // a job already recorded shift by shift: the remaining (last) shift is saved with its operator before it closes
+      const rowA = actual[id];
+      if (body.status === 'DONE' && body.actualEnd && rowA && shiftLogs.some((l) => l.jobId === id)) {
+        const job0 = inHouse.find((x) => x.id === id);
+        const restStart = rowA.workedN ? rowA.segs[rowA.workedN]?.s ?? rowA.start : rowA.start;
+        const endAbs = absOf(baseDate, body.actualEnd);
+        const rest = Math.round(workMinBetween(restStart, endAbs, machineIntervals(shifts, downtimes, job0.machineId, 'actual', baseDate)));
+        if (rest > 0 && endAbs > restStart) {
+          await api(`/jobs/${id}/shift-log`, {
+            method: 'POST',
+            body: { finish: true, minutes: rest, operatorId: body.actualOperatorId || null, shiftId: shiftAt(restStart)?.id || null, startAt: absToDt(restStart), endAt: body.actualEnd }
+          });
+        }
+      }
       await api(`/jobs/${id}`, { method: 'PUT', body });
       // when an urgent job is finished, the jobs it put on hold start again
       const done = inHouse.find((x) => x.id === id);
@@ -1008,6 +1090,68 @@ const ProductionScheduling = () => {
     actualEnd: absToDt(endAbs ?? r.a.end),
     actualOperatorId: operatorOf(r) || null
   });
+  // The job's work inside the shift being viewed (Day plan window), up to now: what "Complete this shift" would save
+  const shiftPart = (r) => {
+    const we = Math.min(winE, nowAbs);
+    const segs = (r.a.segs || []).filter((g) => Math.min(g.e, we) > Math.max(g.s, winS));
+    if (!segs.length || we <= winS) return null;
+    const s = Math.max(segs[0].s, winS);
+    const e = Math.min(segs[segs.length - 1].e, we);
+    const mins = Math.round(workMinBetween(s, e, machineIntervals(shifts, downtimes, r.machineId, 'actual', baseDate)));
+    return mins > 0 ? { s, e, mins } : null;
+  };
+  // Edits the user made in the "Complete this shift" form; every other field is auto-filled from the schedule
+  const [sf, setSf] = useState({});
+  const setF = (patch) => setSf((p) => ({ ...p, ...patch }));
+  const trimNum = (n) => String(Number(Number(n).toFixed(2)));
+  // Values of the shift-wise completion form (auto-filled, each one can be edited)
+  const shiftForm = (r) => {
+    const part = shiftPart(r);
+    if (!part) return null;
+    const startDt = sf.start ?? toInputDt(part.s);
+    const endDt = sf.end ?? toInputDt(part.e);
+    const sAbs = absOf(baseDate, startDt.replace('T', ' '));
+    const eAbs = absOf(baseDate, endDt.replace('T', ' '));
+    const mins = eAbs > sAbs ? Math.round(workMinBetween(sAbs, eAbs, machineIntervals(shifts, downtimes, r.machineId, 'actual', baseDate))) : 0;
+    const plannedQty = r.planned > 0 ? Number((r.qty * Math.min(mins / r.planned, 1)).toFixed(2)) : 0;
+    const dtAuto = Math.round(downtimes.filter((d) => d.machineId === r.machineId).reduce((s, d) => s + Math.max(Math.min(eAbs, absOf(baseDate, d.endAt)) - Math.max(sAbs, absOf(baseDate, d.startAt)), 0), 0));
+    return {
+      startDt, endDt, sAbs, eAbs, mins,
+      operatorId: sf.op !== undefined ? sf.op : String(operatorOf(r) ?? ''),
+      plannedQty: sf.plannedQty ?? trimNum(plannedQty),
+      actualQty: sf.actualQty ?? trimNum(plannedQty),
+      downtime: sf.downtime ?? String(dtAuto),
+      extra: sf.extra ?? '0',
+      reason: sf.reason ?? '',
+      remarks: sf.remarks ?? ''
+    };
+  };
+  // Save only this shift of a multi-shift job for its operator; the job stays Running for the next shift
+  const completeShift = (r) => {
+    const f = shiftForm(r);
+    if (!f) return;
+    if (f.eAbs <= f.sAbs || f.mins <= 0) { say('error', 'Shift end must be after its start and include working time'); return; }
+    if (Number(f.actualQty) < 0 || Number(f.downtime) < 0 || Number(f.extra) < 0) { say('error', 'Quantity and minutes cannot be negative'); return; }
+    run(async () => {
+      await api(`/jobs/${r.id}/shift-log`, {
+        method: 'POST',
+        body: {
+          minutes: f.mins,
+          operatorId: f.operatorId ? Number(f.operatorId) : null,
+          shiftId: shiftAt(f.sAbs)?.id || selShift?.id || null,
+          startAt: f.startDt.replace('T', ' '),
+          endAt: f.endDt.replace('T', ' '),
+          plannedQty: Number(f.plannedQty) || 0,
+          actualQty: Number(f.actualQty) || 0,
+          downtimeMin: Math.round(Number(f.downtime) || 0),
+          extraMin: Math.round(Number(f.extra) || 0),
+          downtimeReason: f.reason || null,
+          note: f.remarks
+        }
+      });
+      closeJob();
+    }, `${selShift?.name || 'Shift'} recorded — the job continues in the next shift`);
+  };
   // Finish a job at a given end date-time ('YYYY-MM-DDTHH:MM'); returns true when saved
   const completeAt = (r, dt) => {
     if (!dt) return false;
@@ -1097,7 +1241,7 @@ const ProductionScheduling = () => {
         key={`hold-${r.id}`}
         className="absolute rounded-sm border border-dashed border-slate-400 bg-slate-100 text-[9px] text-slate-500 flex items-center justify-center overflow-hidden whitespace-nowrap"
         style={{ left: `${l}%`, width: `${w}%`, top: 27, height: 15 }}
-        title={`${r.operation} on hold ${hhmm(gs)}–${hhmm(ge)}${urgentThere ? ' for an urgent job' : ''}`}
+        title={`${r.operation} on hold ${hm12(gs)}–${hm12(ge)}${urgentThere ? ' for an urgent job' : ''}`}
       >
         {w > 7 ? (urgentThere ? 'on hold — urgent job' : 'on hold') : ''}
       </div>
@@ -1119,7 +1263,7 @@ const ProductionScheduling = () => {
         const w = pct(sg.e) - l;
         if (w <= 0.15) return null;
         // dashed = still only expected: a pending job, or the part of a held job that runs after the hold
-        const projected = !(r.isUrgent && force) && mode === 'actual' && (r.status === 'PENDING' || (r.status === 'HOLD' && i >= (r.a.workedN || 0)));
+        const projected = !(r.isUrgent && force) && mode === 'actual' && (r.status === 'PENDING' || (r.status === 'HOLD' && i >= (r.a.workedN || 0)) || (r.resumeAfter > 0 && sg.s >= r.resumeAfter));
         const late = mode === 'actual' && sg.e > (r.p ? r.p.end : sg.e);
         return (
           <div
@@ -1139,8 +1283,8 @@ const ProductionScheduling = () => {
             title={`${r.operation} • ${mode === 'plan' ? 'Plan' : projected ? 'Expected' : 'Actual'} ${stamp(sg.s)} – ${stamp(sg.e)} • ${r.qty} × ${r.cycleMin}m = ${Math.round(mode === 'plan' ? r.planned : r.actualDur)}m`}
           >
             {r.isUrgent && mode === 'actual'
-              ? w > 14 ? `⚡ ${hhmm(sg.s)}–${hhmm(sg.e)}` : w > 2 ? '⚡' : ''
-              : w > 10 ? `${mode === 'plan' ? 'Plan' : projected ? 'Expected' : 'Actual'} ${hhmm(sg.s)}–${hhmm(sg.e)}${mode === 'plan' && w > 24 && opName(operatorOf(r)) ? ` • ${opName(operatorOf(r))}` : ''}` : ''}
+              ? w > 14 ? `⚡ ${hm12(Math.max(sg.s, winS))}–${hm12(Math.min(sg.e, winE))}` : w > 2 ? '⚡' : ''
+              : w > 10 ? `${mode === 'plan' ? 'Plan' : projected ? 'Expected' : 'Actual'} ${hm12(Math.max(sg.s, winS))}–${hm12(Math.min(sg.e, winE))}${mode === 'plan' && w > 24 && opName(operatorOf(r)) ? ` • ${opName(operatorOf(r))}` : ''}` : ''}
           </div>
         );
       });
@@ -1336,7 +1480,7 @@ const ProductionScheduling = () => {
                 return (
                   <span className={`block mt-1 text-[10px] ${clash.length ? 'text-rose-600' : 'text-amber-600'}`}>
                     {opName(jobOperatorId)} is busy {fmtDur(ld.mins)} on {ld.jobs.length} job{ld.jobs.length > 1 ? 's' : ''}, till {stamp(ld.until)}
-                    {clash.length ? ` — clashes with ${clash.map((r) => `${machineName(r.machineId)} (${hhmm(r.a.start)}–${hhmm(r.a.end)})`).join(', ')}` : ''}
+                    {clash.length ? ` — clashes with ${clash.map((r) => `${machineName(r.machineId)} (${hm12(r.a.start)}–${hm12(r.a.end)})`).join(', ')}` : ''}
                   </span>
                 );
               })()}
@@ -1395,12 +1539,12 @@ const ProductionScheduling = () => {
             <div className="grid grid-cols-[1fr_auto_1fr_auto_1fr] items-end gap-2 rounded-lg border-2 border-indigo-200 bg-white p-2.5">
               <label className="text-[11px] text-slate-500">
                 <b className="text-indigo-600">6</b> <span className="font-medium text-slate-700">Start time</span>
-                <input
-                  type="datetime-local"
-                  className={`${inputCls} block w-full mt-1`}
-                  value={job.startAt || (jobPreviews[0] ? toInputDt(jobPreviews[0].start) : '')}
-                  onChange={(e) => setJob({ ...job, startAt: e.target.value })}
-                />
+                <div className="mt-1">
+                  <DateTime12
+                    value={job.startAt || (jobPreviews[0] ? toInputDt(jobPreviews[0].start) : '')}
+                    onChange={(v) => setJob({ ...job, startAt: v })}
+                  />
+                </div>
               </label>
               <span className="pb-2 text-slate-300">+</span>
               <div className="text-[11px] text-slate-500">
@@ -1479,7 +1623,7 @@ const ProductionScheduling = () => {
       {/* Tabs + filters on one line (compact, no scrollbar) */}
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-slate-200">
         <div className="flex flex-nowrap">
-          {[['plan', 'Plan a job', Plus], ['day', 'Day plan', CalendarClock], ['jobs', 'Day jobs', ClipboardList], ['week', 'Week', Gauge]].map(([id, label, Icon]) => (
+          {[['plan', 'Plan a job', Plus], ['day', 'Day plan', CalendarClock], ['jobs', 'Day jobs', ClipboardList], ['week', 'Week', Gauge], ['performance', 'Performance', BarChart3]].map(([id, label, Icon]) => (
             <button key={id} onClick={() => setView(id)} className={`flex items-center gap-1 px-2.5 py-2 text-xs whitespace-nowrap border-b-2 -mb-px ${view === id ? 'border-indigo-600 text-indigo-700 font-semibold' : 'border-transparent text-slate-500 hover:text-slate-800'}`}><Icon size={13} /> {label}</button>
           ))}
         </div>
@@ -1508,8 +1652,8 @@ const ProductionScheduling = () => {
                   <SearchSelect value={dt.machineId || machines[0]?.id || ''} onChange={(v) => setDt({ ...dt, machineId: v })} options={machines.map((m) => ({ value: m.id, label: m.name }))} placeholder="Select machine…" />
                 </label>
                 <label>Date<input type="date" min={baseDate} className={`${inputCls} block w-full`} value={dt.date} onChange={(e) => setDt({ ...dt, date: e.target.value })} /></label>
-                <label>From<input type="time" className={`${inputCls} block w-full`} value={dt.start} onChange={(e) => setDt({ ...dt, start: e.target.value })} /></label>
-                <label>To<input type="time" className={`${inputCls} block w-full`} value={dt.end} onChange={(e) => setDt({ ...dt, end: e.target.value })} /></label>
+                <label>From<Time12 className="block" value={dt.start} onChange={(v) => setDt({ ...dt, start: v })} /></label>
+                <label>To<Time12 className="block" value={dt.end} onChange={(v) => setDt({ ...dt, end: v })} /></label>
               </div>
               <div className="flex gap-1">
                 <button onClick={() => setDt({ ...dt, planned: true })} className={`flex-1 h-8 rounded-md border text-[11px] ${dt.planned ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium' : 'border-slate-200'}`}>Scheduled</button>
@@ -1540,7 +1684,7 @@ const ProductionScheduling = () => {
                 <span key={`${dayIdx}-${selShift.id}`} className="px-3 flex items-center gap-1.5 text-xs font-medium text-slate-700 whitespace-nowrap border-x border-slate-100">
                   {toMin(selShift.end) <= toMin(selShift.start) ? <Moon size={13} className="text-indigo-500" /> : <Sun size={13} className="text-amber-500" />}
                   {selShift.name}
-                  <span className="text-slate-400 font-normal">{selShift.start}–{selShift.end}</span>
+                  <span className="text-slate-400 font-normal">{t12(selShift.start)}–{t12(selShift.end)}</span>
                 </span>
                 <button className="h-full px-2 text-slate-500 hover:bg-slate-50 hover:text-slate-800 rounded-r-md" onClick={nextShift} title="Next shift"><ChevronRight size={15} /></button>
               </div>
@@ -1567,7 +1711,7 @@ const ProductionScheduling = () => {
                   />
                 </div>
                 <div className="relative h-9">
-                  {selShift && <div className="absolute top-0 left-0 right-0 h-4 text-[10px] font-medium text-indigo-700 bg-indigo-50 pl-1 rounded-sm">{selShift.name} • {selShift.start}–{selShift.end}</div>}
+                  {selShift && <div className="absolute top-0 left-0 right-0 h-4 text-[10px] font-medium text-indigo-700 bg-indigo-50 pl-1 rounded-sm">{selShift.name} • {t12(selShift.start)}–{t12(selShift.end)}</div>}
                   {ticks.map((t) => (
                     <div key={t} className="absolute bottom-0 text-[10px] text-slate-500" style={{ left: `${pct(dayIdx * DAY + t)}%`, transform: t === gStart ? 'none' : t === gEnd ? 'translateX(-100%)' : 'translateX(-50%)' }}>{hourLabel(t)}</div>
                   ))}
@@ -1698,7 +1842,7 @@ const ProductionScheduling = () => {
                     {dts.map((d) => (
                       <tr key={`dt${d.id}`} className="border-b border-slate-100">
                         <td colSpan={9} className={`py-1.5 px-2 text-[11px] ${d.planned ? 'text-amber-700 bg-amber-50/50' : 'text-rose-700 bg-rose-50/50'}`}>
-                          <Wrench size={11} className="inline mr-1" />{d.planned ? 'Scheduled downtime' : 'Breakdown'} • {d.startAt.slice(5, 16)} → {d.endAt.slice(5, 16)} • {d.reason}
+                          <Wrench size={11} className="inline mr-1" />{d.planned ? 'Scheduled downtime' : 'Breakdown'} • {dt12(d.startAt)} → {dt12(d.endAt)} • {d.reason}
                         </td>
                       </tr>
                     ))}
@@ -1759,6 +1903,10 @@ const ProductionScheduling = () => {
       </Section>
       )}
 
+      {view === 'performance' && (
+        <ProductionPerformance rows={rows} downtimes={downtimes} shifts={shifts} machines={machines} operators={operators} baseDate={baseDate} nowAbs={nowAbs} dayIdx={dayIdx} operatorOf={operatorOf} shiftLogs={shiftLogs} />
+      )}
+
       <div>
         <button className={btnGhost} onClick={() => setShowMore((v) => !v)}>{showMore ? 'Hide' : 'Show'} shifts &amp; operators, outsourced jobs, downtime log and reports</button>
         {showMore && (
@@ -1780,8 +1928,8 @@ const ProductionScheduling = () => {
                   <div key={s.id} className="border border-slate-200 rounded-lg p-3">
                     <div className="flex flex-wrap items-end gap-3 mb-3">
                       <div className="text-sm font-medium text-slate-800 w-36">{s.name}</div>
-                      <label className="text-[11px] text-slate-500">Start<input type="time" className={`${inputCls} block`} value={d.start} onChange={(e) => set({ start: e.target.value })} /></label>
-                      <label className="text-[11px] text-slate-500">End<input type="time" className={`${inputCls} block`} value={d.end} onChange={(e) => set({ end: e.target.value })} /></label>
+                      <label className="text-[11px] text-slate-500">Start<Time12 className="block" value={d.start} onChange={(v) => set({ start: v })} /></label>
+                      <label className="text-[11px] text-slate-500">End<Time12 className="block" value={d.end} onChange={(v) => set({ end: v })} /></label>
                       
                       
                       <div className="text-xs text-slate-500 pb-1.5">Working: <b className="text-slate-800">{fmtDur(shWork(d))}</b></div>
@@ -1970,16 +2118,72 @@ const ProductionScheduling = () => {
                     </button>
                   </div>
                 )}
+                {sel.status !== 'DONE' && (() => {
+                  const part = shiftPart(sel);
+                  const mine = shiftLogs.filter((l) => l.jobId === sel.id);
+                  const recorded = part && mine.some((l) => absOf(baseDate, l.startAt) < winE && absOf(baseDate, l.endAt) > winS);
+                  return (
+                    <div className="border border-indigo-200 bg-indigo-50/40 rounded-md p-2 space-y-2">
+                      <div className="font-medium text-slate-700">Only this shift done? <span className="font-normal text-slate-400">— job continues in the next shift</span></div>
+                      {mine.length > 0 && (
+                        <div className="text-[10px] text-slate-600 space-y-0.5">
+                          {mine.map((l) => <div key={l.id}>✓ {stamp(absOf(baseDate, l.startAt))} → {stamp(absOf(baseDate, l.endAt))} · {fmtDur(l.minutes)} · {opName(l.operatorId) || 'Unassigned'}{l.actualQty != null ? ` · ${trimNum(l.actualQty)}/${trimNum(l.plannedQty || 0)} qty` : ''}{l.downtimeMin > 0 ? ` · downtime ${l.downtimeMin}m${l.downtimeReason ? ` (${l.downtimeReason})` : ''}` : ''}{l.extraMin > 0 ? ` · extra ${l.extraMin}m` : ''}</div>)}
+                        </div>
+                      )}
+                      {part ? (
+                        (() => {
+                          const f = shiftForm(sel);
+                          const lab = 'text-[11px] text-slate-500';
+                          const num = `${inputCls} block w-full mt-1`;
+                          const dtLive = Number(f.downtime) || 0;
+                          return (
+                            <>
+                              <div className="text-[11px] text-slate-600">{selShift?.name} · <b>{fmtDur(f.mins)}</b> of work between the start and end below</div>
+                              <label className={`${lab} block`}>Operator name
+                                <SearchSelect
+                                  value={f.operatorId}
+                                  onChange={(v) => setF({ op: v })}
+                                  placeholder="Unassigned"
+                                  options={[{ value: '', label: 'Unassigned' }, ...operators.map((o) => ({ value: o.id, label: o.name }))]}
+                                />
+                              </label>
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className={lab}>Shift start time<div className="mt-1"><DateTime12 value={f.startDt} onChange={(v) => setF({ start: v })} /></div></div>
+                                <div className={lab}>Shift end time<div className="mt-1"><DateTime12 value={f.endDt} onChange={(v) => setF({ end: v })} /></div></div>
+                                <label className={lab}>Planned production quantity<input type="number" min="0" step="any" className={num} value={f.plannedQty} onChange={(e) => setF({ plannedQty: e.target.value })} /></label>
+                                <label className={lab}>Actual completed quantity<input type="number" min="0" step="any" className={num} value={f.actualQty} onChange={(e) => setF({ actualQty: e.target.value })} /></label>
+                                <label className={lab}>Downtime (minutes)<input type="number" min="0" className={num} value={f.downtime} onChange={(e) => setF({ downtime: e.target.value })} /></label>
+                                <label className={lab}>Extra time (minutes)<input type="number" min="0" className={num} value={f.extra} onChange={(e) => setF({ extra: e.target.value })} /></label>
+                              </div>
+                              <label className={`${lab} block`}>Downtime reason{dtLive > 0 ? '' : ' (only needed when there is downtime)'}
+                                <select className={num} value={f.reason} onChange={(e) => setF({ reason: e.target.value })}>
+                                  <option value="">{dtLive > 0 ? 'Select reason…' : '— none —'}</option>
+                                  {downtimeReasons.map((r) => <option key={r} value={r}>{r}</option>)}
+                                </select>
+                              </label>
+                              <label className={`${lab} block`}>Remarks
+                                <textarea className={`${inputCls} block w-full mt-1 h-14 py-1.5`} placeholder="Notes for the next shift (optional)" value={f.remarks} onChange={(e) => setF({ remarks: e.target.value })} />
+                              </label>
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="text-[10px] text-amber-700">{recorded ? 'This shift is already recorded for this job.' : ''}</div>
+                                <button className={btnPrimary} disabled={!!recorded || f.mins <= 0} onClick={() => completeShift(sel)}><Check size={13} /> Complete this shift</button>
+                              </div>
+                            </>
+                          );
+                        })()
+                      ) : (
+                        <div className="text-[10px] text-slate-500">Open the Day plan shift in which this job worked (it must have started) to record it.</div>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div className="border border-slate-200 rounded-md p-2 space-y-2">
                   <div className="font-medium text-slate-700">Job finished? <span className="font-normal text-slate-400">— enter the end date and time</span></div>
                   <div className="flex items-end gap-2">
                     <label className="flex-1 text-[11px] text-slate-500">End time
-                      <input
-                        type="datetime-local"
-                        className={`${inputCls} block w-full`}
-                        value={finishAt || toInputDt(sel.a.end)}
-                        onChange={(e) => setFinishAt(e.target.value)}
-                      />
+                      <div className="mt-1">
+                        <DateTime12 value={finishAt || toInputDt(sel.a.end)} onChange={setFinishAt} />
+                      </div>
                     </label>
                     <button className={btnPrimary} onClick={() => { if (completeAt(sel, finishAt || toInputDt(sel.a.end))) closeJob(); }}><Check size={13} /> Mark done</button>
                   </div>

@@ -23,6 +23,7 @@ router.get('/work-orders/:id/setups', view, handle((req) => service.getWorkOrder
 router.post('/jobs/reset-queue', manage, handle((req) => service.resetQueue(req.body && req.body.machineId)));
 router.post('/jobs', manage, handle((req) => service.createJob(req.body, req.user && req.user.id)));
 router.put('/jobs/:id', manage, handle((req) => service.updateJob(req.params.id, req.body)));
+router.post('/jobs/:id/shift-log', manage, handle((req) => service.addShiftLog(req.params.id, req.body, req.user && req.user.id)));
 router.post('/jobs/:id/move', manage, handle((req) => service.moveJob(req.params.id, req.body.direction)));
 router.delete('/jobs/:id', manage, handle((req) => service.deleteJob(req.params.id)));
 

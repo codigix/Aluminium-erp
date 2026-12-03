@@ -133,7 +133,35 @@ const getBoard = async () => {
 
   const downtimeReasons = await listDowntimeReasons();
 
+  const [logRows] = await pool.query(
+    `SELECT id, job_id, workstation_id, operator_id, shift_id, minutes_worked, note,
+            planned_qty, actual_qty, downtime_min, extra_min, downtime_reason,
+            DATE_FORMAT(start_at, '%Y-%m-%d %H:%i') AS start_at,
+            DATE_FORMAT(end_at, '%Y-%m-%d %H:%i') AS end_at
+     FROM prod_job_shift_logs
+     WHERE end_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+        OR job_id IN (SELECT id FROM prod_schedule_jobs WHERE status <> 'DONE')
+     ORDER BY start_at ASC, id ASC`
+  );
+  const shiftLogs = logRows.map((l) => ({
+    id: l.id,
+    jobId: l.job_id,
+    machineId: l.workstation_id,
+    operatorId: l.operator_id,
+    shiftId: l.shift_id,
+    minutes: Number(l.minutes_worked) || 0,
+    note: l.note || '',
+    plannedQty: num(l.planned_qty),
+    actualQty: num(l.actual_qty),
+    downtimeMin: Number(l.downtime_min) || 0,
+    extraMin: Number(l.extra_min) || 0,
+    downtimeReason: l.downtime_reason || '',
+    startAt: l.start_at,
+    endAt: l.end_at
+  }));
+
   return {
+    shiftLogs,
     machines: machines.map((m) => ({ id: m.id, code: m.workstation_code, name: m.workstation_name, type: m.workstation_type })),
     operators,
     shifts,
@@ -147,6 +175,43 @@ const getBoard = async () => {
 const listDowntimeReasons = async () => {
   const [rows] = await pool.query('SELECT reason FROM prod_downtime_reasons WHERE is_active = 1 ORDER BY sort_no ASC, id ASC');
   return rows.map((r) => r.reason);
+};
+
+// One shift of a job that runs over several shifts, with the operator who worked it.
+// finish=false: the job stays RUNNING and the minutes add to what it already ran (the next shift continues it).
+// finish=true: only the entry is saved (the last shift, written while the job is marked Done).
+const optNum = (v) => (v === undefined || v === null || v === '' || Number.isNaN(Number(v)) || Number(v) < 0 ? null : Number(v));
+const addShiftLog = async (jobId, data = {}, userId = null) => {
+  const [[job]] = await pool.query('SELECT id, workstation_id, status, worked_min FROM prod_schedule_jobs WHERE id = ?', [jobId]);
+  if (!job) throw fail('Job not found', 404);
+  const startAt = String(data.startAt || '');
+  const endAt = String(data.endAt || '');
+  if (!DATETIME_RE.test(startAt) || !DATETIME_RE.test(endAt)) throw fail('Shift start and end are required');
+  if (endAt <= startAt) throw fail('Shift end must be after its start');
+  const minutes = Number(data.minutes);
+  if (!(minutes > 0)) throw fail('No work minutes to record for this shift');
+  const finish = !!data.finish;
+  if (!finish && job.status === 'DONE') throw fail('This job is already done');
+
+  await pool.query(
+    `INSERT INTO prod_job_shift_logs (job_id, workstation_id, operator_id, shift_id, start_at, end_at, minutes_worked, note,
+                                     planned_qty, actual_qty, downtime_min, extra_min, downtime_reason, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [jobId, job.workstation_id, data.operatorId || null, data.shiftId || null, `${startAt}:00`, `${endAt}:00`, Math.round(minutes * 100) / 100, String(data.note || '').trim().slice(0, 255) || null,
+      optNum(data.plannedQty), optNum(data.actualQty), Math.max(Math.round(Number(data.downtimeMin) || 0), 0), Math.max(Math.round(Number(data.extraMin) || 0), 0),
+      String(data.downtimeReason || '').trim().slice(0, 150) || null, userId || null]
+  );
+  if (!finish) {
+    await pool.query(
+      `UPDATE prod_schedule_jobs
+          SET worked_min = COALESCE(worked_min, 0) + ?,
+              worked_from = COALESCE(worked_from, ?),
+              status = 'RUNNING'
+        WHERE id = ?`,
+      [Math.round(minutes), `${startAt}:00`, jobId]
+    );
+  }
+  return { ok: true };
 };
 
 const addDowntimeReason = async (reason) => {
@@ -610,6 +675,7 @@ const setShiftOperator = async (shiftId, data) => {
 
 module.exports = {
   addDowntimeReason,
+  addShiftLog,
   listDowntimeReasons,
   getBoard,
   listWorkOrders,
