@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Swal from 'sweetalert2';
+import { promptApprovalWithAdmin } from '../utils/approvalAdmin';
 import { CheckCircle2, XCircle, Clock, Search, RefreshCw, Eye, FileText, TrendingDown, Download } from 'lucide-react';
 import { Modal } from '../components/ui.jsx';
 import { successToast, errorToast } from '../utils/toast';
@@ -117,20 +118,15 @@ const QuotationApprovals = () => {
   };
 
   const handleApprove = async (row) => {
-    const res = await Swal.fire({
+    // Who is approving (Admin Master) + remarks; that admin's signature is printed on the approved quotation PDF
+    const picked = await promptApprovalWithAdmin(authFetch, {
       title: `Approve ${row.quote_number}?`,
-      html: `<div style="font-size:13px">Vendor: <b>${row.vendor_name || '—'}</b><br/>Grand Total: <b>${formatCurrency(row.grand_total)}</b><br/><br/>An approval reference code will be generated. No Purchase Order is created — Procurement creates it separately.</div>`,
-      input: 'textarea',
-      inputPlaceholder: 'Approval remarks (optional)',
-      icon: 'question',
-      showCancelButton: true,
-      confirmButtonText: 'Approve',
-      confirmButtonColor: '#059669'
+      html: `<div style="font-size:13px">Vendor: <b>${row.vendor_name || '—'}</b><br/>Grand Total: <b>${formatCurrency(row.grand_total)}</b><br/><br/>An approval reference code will be generated. No Purchase Order is created — Procurement creates it separately.</div>`
     });
-    if (!res.isConfirmed) return;
+    if (!picked) return;
     setActing(true);
     try {
-      const data = await authFetch(`/quotations/${row.id}/approve`, { method: 'POST', body: JSON.stringify({ remarks: res.value || null }) });
+      const data = await authFetch(`/quotations/${row.id}/approve`, { method: 'POST', body: JSON.stringify({ remarks: picked.remarks, adminId: picked.adminId, printSignature: picked.printSignature }) });
       await Swal.fire({ icon: 'success', title: 'Quotation Approved', html: `Approval Reference Code<br/><b style="font-size:18px;font-family:monospace">${data.data?.approval_code || ''}</b>` });
       setDetail(null);
       load();

@@ -256,7 +256,7 @@ const getQuotations = async (filters = {}) => {
 
   let query = `
     SELECT q.*, v.vendor_name, so.so_number,
-           (SELECT u_appr.username FROM users u_appr WHERE u_appr.id = q.approved_by) AS approved_by_name,
+           COALESCE((SELECT am_a.admin_name FROM admin_master am_a WHERE am_a.id = q.approved_admin_id), (SELECT u_appr.username FROM users u_appr WHERE u_appr.id = q.approved_by)) AS approved_by_name,
            COALESCE(
              (SELECT po_l.po_number FROM purchase_orders po_l WHERE po_l.quotation_id = q.id ORDER BY po_l.id DESC LIMIT 1),
              NULLIF(mr.linked_po_number, '')
@@ -1202,6 +1202,9 @@ const generateQuotationPDF = async (quotationId) => {
   const { getHostCompanyLogoBase64 } = require('../utils/hostCompanyLogoHelper');
   const logoBase64 = getHostCompanyLogoBase64(activeCompany);
 
+  // Admin Master person who approved this quotation: their authorized signature is printed on the sheet
+  const approver = await require('./adminMasterService').getApproverForPdf(quotation.approved_admin_id, quotation.print_approver_signature !== 0 && quotation.print_approver_signature !== false);
+
   const [vendorRows] = await pool.query('SELECT * FROM vendors WHERE id = ?', [quotation.vendor_id]);
   const vendor = vendorRows[0];
 
@@ -1602,6 +1605,24 @@ const generateQuotationPDF = async (quotationId) => {
           color: #111827;
         }
 
+        .sign-block {
+          display: flex;
+          flex-direction: column;
+          align-items: flex-end;
+        }
+
+        .sign-img {
+          max-height: 15mm;
+          max-width: 50mm;
+          object-fit: contain;
+          margin-bottom: 1px;
+        }
+
+        .sign-name {
+          font-size: 9px;
+          color: #374151;
+        }
+
         .footer {
           height: 5mm;
           display: flex;
@@ -1787,7 +1808,11 @@ const generateQuotationPDF = async (quotationId) => {
           {{#isLastPage}}
           <div class="sign-row">
             <div class="sign-for">For {{hostCompanyName}}</div>
-            <div class="sign-label">Authorised Signatory</div>
+            <div class="sign-block">
+              {{#approverSignature}}<img class="sign-img" src="{{approverSignature}}" />{{/approverSignature}}
+              <div class="sign-label">Authorised Signatory</div>
+              {{#approverName}}<div class="sign-name">{{approverName}}{{#approverDesignation}} &middot; {{approverDesignation}}{{/approverDesignation}}</div>{{/approverName}}
+            </div>
           </div>
           {{/isLastPage}}
         </div>
@@ -2069,7 +2094,10 @@ const generateQuotationPDF = async (quotationId) => {
     hostPhone: activeCompany?.phone || '',
     hostContactPerson: activeCompany?.contact_person || '',
     invoiceFooterNotes,
-    logoBase64
+    logoBase64,
+    approverSignature: approver?.signature || null,
+    approverName: approver?.name || null,
+    approverDesignation: approver?.designation || null
   };
 
   // The last sheet carries totals / terms / note / signature, so it holds up to 10 item rows. Every earlier sheet has

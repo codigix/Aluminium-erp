@@ -138,7 +138,65 @@ const createLogin = async (id, { username, password, roleId }) => {
   return getAdminById(id);
 };
 
+// ── Approvers: who can be chosen as "approved by" on a Quotation / Purchase Order approval ──
+// Active admins only. isMe marks the admin whose login is the current user (pre-selected on the approval screen).
+const getApprovers = async (userId = null) => {
+  const [rows] = await pool.query(
+    `SELECT id, admin_name, designation, user_id, authorized_signature, authorized_signature IS NOT NULL AND authorized_signature <> '' AS has_signature
+     FROM admin_master WHERE status = 'ACTIVE' ORDER BY admin_name ASC`
+  );
+  return rows.map(r => ({
+    id: r.id,
+    admin_name: r.admin_name,
+    designation: r.designation,
+    has_signature: !!r.has_signature,
+    authorized_signature: r.authorized_signature || null,
+    is_me: !!(userId && r.user_id && Number(r.user_id) === Number(userId))
+  }));
+};
+
+// Validates the admin chosen on an approval. When the Admin Master has active admins, one must be chosen;
+// when it is empty the approval works exactly as before (no admin recorded).
+const resolveApprover = async (adminId) => {
+  try {
+    return await resolveApproverStrict(adminId);
+  } catch (e) {
+    // Admin Master table not created yet: approve exactly as before (no admin recorded)
+    if (e && e.code === 'ER_NO_SUCH_TABLE') return null;
+    throw e;
+  }
+};
+
+const resolveApproverStrict = async (adminId) => {
+  if (adminId) {
+    const [rows] = await pool.query('SELECT id, status FROM admin_master WHERE id = ?', [adminId]);
+    if (!rows.length) { const e = new Error('Selected approver was not found in Admin Master'); e.status = 400; throw e; }
+    if (rows[0].status !== 'ACTIVE') { const e = new Error('Selected approver is inactive'); e.status = 400; throw e; }
+    return Number(rows[0].id);
+  }
+  const [[cnt]] = await pool.query("SELECT COUNT(*) AS n FROM admin_master WHERE status = 'ACTIVE'");
+  if (cnt.n > 0) { const e = new Error('Select the Admin who is approving'); e.status = 400; throw e; }
+  return null;
+};
+
+// Name, designation and signature (base64 data URI) of the approver, for the PDFs
+const getApproverForPdf = async (adminId, printSignature = true) => {
+  if (!adminId) return null;
+  const [rows] = await pool.query('SELECT admin_name, designation, authorized_signature FROM admin_master WHERE id = ?', [adminId]);
+  if (!rows.length) return null;
+  const { getHostCompanySignatureBase64 } = require('../utils/hostCompanyLogoHelper');
+  return {
+    name: rows[0].admin_name,
+    designation: rows[0].designation || '',
+    // the approver can choose not to print the signature (name and designation still print)
+    signature: printSignature === false || Number(printSignature) === 0 ? null : getHostCompanySignatureBase64({ authorized_signature: rows[0].authorized_signature })
+  };
+};
+
 module.exports = {
+  getApprovers,
+  resolveApprover,
+  getApproverForPdf,
   getAdmins,
   getAdminById,
   createAdmin,

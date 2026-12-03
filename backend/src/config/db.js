@@ -427,7 +427,9 @@ const ensureQuotationApprovalSchema = async () => {
       { name: 'approved_by', definition: 'INT NULL' },
       { name: 'approved_at', definition: 'DATETIME NULL' },
       { name: 'submitted_for_approval_by', definition: 'INT NULL' },
-      { name: 'submitted_for_approval_at', definition: 'DATETIME NULL' }
+      { name: 'submitted_for_approval_at', definition: 'DATETIME NULL' },
+      { name: 'approved_admin_id', definition: 'INT NULL' }, // Admin Master person who approved (their signature goes on the PDF)
+      { name: 'print_approver_signature', definition: 'TINYINT(1) NOT NULL DEFAULT 1' } // approver chose to print (1) or not print (0) the signature on the PDF
     ].filter(c => !existing.has(c.name));
     if (approvalCols.length > 0) {
       await connection.query(`ALTER TABLE quotations ${approvalCols.map(c => `ADD COLUMN \`${c.name}\` ${c.definition}`).join(', ')}`);
@@ -505,7 +507,9 @@ const ensurePoApprovalSchema = async () => {
       { name: 'po_approval_code', definition: 'VARCHAR(30) NULL' },
       { name: 'po_approval_remarks', definition: 'TEXT NULL' },
       { name: 'submitted_for_approval_by', definition: 'INT NULL' },
-      { name: 'submitted_for_approval_at', definition: 'DATETIME NULL' }
+      { name: 'submitted_for_approval_at', definition: 'DATETIME NULL' },
+      { name: 'approved_admin_id', definition: 'INT NULL' }, // Admin Master person who approved (their signature goes on the PDF)
+      { name: 'print_approver_signature', definition: 'TINYINT(1) NOT NULL DEFAULT 1' } // approver chose to print (1) or not print (0) the signature on the PDF
     ].filter(c => !existing.has(c.name));
     if (cols.length > 0) {
       await connection.query(`ALTER TABLE purchase_orders ${cols.map(c => `ADD COLUMN \`${c.name}\` ${c.definition}`).join(', ')}`);

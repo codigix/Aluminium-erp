@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Swal from 'sweetalert2';
+import { promptApprovalWithAdmin } from '../utils/approvalAdmin';
 import { CheckCircle2, XCircle, Clock, Search, RefreshCw, Eye, Download } from 'lucide-react';
 import { Modal } from '../components/ui.jsx';
 import { successToast, errorToast } from '../utils/toast';
@@ -105,20 +106,15 @@ const POApprovals = ({ onCountChange }) => {
   };
 
   const handleApprove = async (row) => {
-    const res = await Swal.fire({
+    // Who is approving (Admin Master) + remarks; that admin's signature is printed on the PO PDF
+    const picked = await promptApprovalWithAdmin(authFetch, {
       title: `Approve ${esc(row.po_number)}?`,
-      html: `<div style="font-size:13px">Vendor: <b>${esc(row.vendor_name || '—')}</b><br/>PO Value: <b>${formatCurrency(row.total_amount)}</b>${row.quotation_approval_code ? `<br/>Quotation approval: <b>${esc(row.quotation_approval_code)}</b>` : ''}<br/><br/>A PO approval code will be generated and the PO becomes <b>Ordered</b>. The vendor is not emailed automatically.</div>`,
-      input: 'textarea',
-      inputPlaceholder: 'Approval remarks (optional)',
-      icon: 'question',
-      showCancelButton: true,
-      confirmButtonText: 'Approve',
-      confirmButtonColor: '#059669'
+      html: `<div style="font-size:13px">Vendor: <b>${esc(row.vendor_name || '—')}</b><br/>PO Value: <b>${formatCurrency(row.total_amount)}</b>${row.quotation_approval_code ? `<br/>Quotation approval: <b>${esc(row.quotation_approval_code)}</b>` : ''}<br/><br/>A PO approval code will be generated and the PO becomes <b>Ordered</b>. The vendor is not emailed automatically.</div>`
     });
-    if (!res.isConfirmed) return;
+    if (!picked) return;
     setActing(true);
     try {
-      const data = await authFetch(`/purchase-orders/${row.id}/approve`, { method: 'POST', body: JSON.stringify({ remarks: res.value || null }) });
+      const data = await authFetch(`/purchase-orders/${row.id}/approve`, { method: 'POST', body: JSON.stringify({ remarks: picked.remarks, adminId: picked.adminId, printSignature: picked.printSignature }) });
       await Swal.fire({ icon: 'success', title: 'Purchase Order Approved', html: `PO Approval Code<br/><b style="font-size:18px;font-family:monospace">${esc(data.approval_code || '')}</b>` });
       setDetail(null);
       load();

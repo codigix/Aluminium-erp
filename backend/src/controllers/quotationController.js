@@ -234,7 +234,7 @@ const submitQuotationForApproval = async (req, res, next) => {
 
 const approveQuotation = async (req, res, next) => {
   try {
-    const result = await quotationApprovalService.approveQuotation(req.params.quotationId, req.user?.id, req.body?.remarks);
+    const result = await quotationApprovalService.approveQuotation(req.params.quotationId, req.user?.id, req.body?.remarks, req.body?.adminId, req.body?.printSignature !== false);
     res.json({ message: `Quotation approved. Reference: ${result.approval_code}`, data: result });
   } catch (error) {
     next(error);

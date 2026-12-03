@@ -14,6 +14,11 @@ const signaturePath = (req) =>
 
 const fail = (res, error, code = 400) => res.status(code).json({ error: error.message || String(error) });
 
+// Approvers to choose from on the Quotation / PO approval screens (needs the approve permission, not user management)
+router.get('/approvers', authorize(['QUOTATION_APPROVE', 'PO_APPROVE', 'USER_MANAGE']), async (req, res) => {
+  try { res.json(await adminMasterService.getApprovers(req.user && req.user.id)); } catch (e) { fail(res, e, 500); }
+});
+
 router.get('/', guard, async (req, res) => {
   try { res.json(await adminMasterService.getAdmins()); } catch (e) { fail(res, e, 500); }
 });

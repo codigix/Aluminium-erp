@@ -169,7 +169,7 @@ const bulkSubmitForApproval = async (poIds, userId, remarks = null) => {
 };
 
 // Admin: PENDING_APPROVAL → ORDERED + PA code (same side effects as the previous approval: approved_by/at, MR → PO_CREATED)
-const approvePurchaseOrder = async (poId, userId, remarks = null) => {
+const approvePurchaseOrder = async (poId, userId, remarks = null, adminId = null, printSignature = true) => {
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -182,12 +182,14 @@ const approvePurchaseOrder = async (poId, userId, remarks = null) => {
       throw httpError('Cannot approve PO without a vendor. Please edit the PO to assign a vendor first.');
     }
 
+    // Admin Master person who approves (their signature is printed on the PO PDF)
+    const approvedAdminId = await require('./adminMasterService').resolveApprover(adminId);
     const approvalCode = await generateApprovalCode(connection);
     const [res] = await connection.execute(
       `UPDATE purchase_orders
-       SET status = 'ORDERED', approved_by = ?, approved_at = NOW(), po_approval_code = ?, po_approval_remarks = ?
+       SET status = 'ORDERED', approved_by = ?, approved_admin_id = ?, print_approver_signature = ?, approved_at = NOW(), po_approval_code = ?, po_approval_remarks = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`,
-      [userId || null, approvalCode, remarks || null, po.id]
+      [userId || null, approvedAdminId, printSignature === false ? 0 : 1, approvalCode, remarks || null, po.id]
     );
     if (!res.affectedRows) throw httpError(`Purchase Order ${po.po_number} was already processed.`, 409);
 
@@ -206,12 +208,12 @@ const approvePurchaseOrder = async (poId, userId, remarks = null) => {
   }
 };
 
-const bulkApprovePurchaseOrders = async (poIds, userId, remarks = null) => {
+const bulkApprovePurchaseOrders = async (poIds, userId, remarks = null, adminId = null) => {
   const approved = [];
   const failed = [];
   for (const poId of poIds) {
     try {
-      approved.push(await approvePurchaseOrder(poId, userId, remarks));
+      approved.push(await approvePurchaseOrder(poId, userId, remarks, adminId));
     } catch (err) {
       failed.push({ poId, reason: err.message });
     }
@@ -290,7 +292,7 @@ const applyRevisionRules = async (connection, existingPo, beforeSnapshot, userId
 
   await connection.execute(
     `UPDATE purchase_orders
-     SET status = 'DRAFT', po_approval_code = NULL, approved_by = NULL, approved_at = NULL,
+     SET status = 'DRAFT', po_approval_code = NULL, approved_by = NULL, approved_admin_id = NULL, approved_at = NULL,
          po_approval_remarks = 'Commercial terms changed after approval — re-approval required'
      WHERE id = ?`,
     [existingPo.id]
@@ -333,7 +335,7 @@ const listApprovals = async ({ status = 'PENDING_APPROVAL', search = '' } = {}) 
             COALESCE(po.quotation_approval_code, q.approval_code) AS quotation_approval_code,
             po.total_amount, po.expected_delivery_date, po.created_at,
             po.po_approval_code, po.po_approval_remarks, po.approved_at, po.submitted_for_approval_at,
-            ua.username AS approved_by_name, us.username AS submitted_by_name,
+            COALESCE(am_appr.admin_name, ua.username) AS approved_by_name, us.username AS submitted_by_name,
             (SELECT COUNT(*) FROM purchase_order_items poi WHERE poi.purchase_order_id = po.id) AS items_count,
             (SELECT h.acted_at FROM po_approval_history h WHERE h.po_id = po.id AND h.action = 'REJECTED' ORDER BY h.id DESC LIMIT 1) AS rejected_at,
             (SELECT u.username FROM po_approval_history h JOIN users u ON u.id = h.acted_by WHERE h.po_id = po.id AND h.action = 'REJECTED' ORDER BY h.id DESC LIMIT 1) AS rejected_by_name
@@ -341,7 +343,7 @@ const listApprovals = async ({ status = 'PENDING_APPROVAL', search = '' } = {}) 
      LEFT JOIN vendors v ON v.id = po.vendor_id
      LEFT JOIN material_requests mr ON mr.id = po.mr_id
      LEFT JOIN quotations q ON q.id = po.quotation_id
-     LEFT JOIN users ua ON ua.id = po.approved_by
+     LEFT JOIN users ua ON ua.id = po.approved_by LEFT JOIN admin_master am_appr ON am_appr.id = po.approved_admin_id
      LEFT JOIN users us ON us.id = po.submitted_for_approval_by
      WHERE ${where}
      ORDER BY COALESCE(po.submitted_for_approval_at, po.updated_at, po.created_at) DESC
@@ -372,10 +374,10 @@ const getApprovalDetail = async (poId) => {
   const [[extra]] = await pool.query(
     `SELECT po.po_approval_code, po.po_approval_remarks, po.approved_at, po.submitted_for_approval_at,
             COALESCE(po.quotation_approval_code, q.approval_code) AS quotation_approval_code, q.quote_number,
-            ua.username AS approved_by_name, us.username AS submitted_by_name, mr.mr_number
+            COALESCE(am_appr.admin_name, ua.username) AS approved_by_name, us.username AS submitted_by_name, mr.mr_number
      FROM purchase_orders po
      LEFT JOIN quotations q ON q.id = po.quotation_id
-     LEFT JOIN users ua ON ua.id = po.approved_by
+     LEFT JOIN users ua ON ua.id = po.approved_by LEFT JOIN admin_master am_appr ON am_appr.id = po.approved_admin_id
      LEFT JOIN users us ON us.id = po.submitted_for_approval_by
      LEFT JOIN material_requests mr ON mr.id = po.mr_id
      WHERE po.id = ?`,

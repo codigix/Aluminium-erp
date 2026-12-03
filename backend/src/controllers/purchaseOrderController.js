@@ -118,7 +118,9 @@ const approvePurchaseOrder = async (req, res, next) => {
     const result = await purchaseOrderService.approvePurchaseOrder(
       req.params.poId,
       req.user.id,
-      req.body?.remarks || null
+      req.body?.remarks || null,
+      req.body?.adminId || null,
+      req.body?.printSignature !== false
     );
     res.json(result);
   } catch (error) {
@@ -132,7 +134,7 @@ const bulkApprovePurchaseOrders = async (req, res, next) => {
     if (!Array.isArray(poIds) || poIds.length === 0) {
       return res.status(400).json({ message: 'No Purchase Order IDs provided' });
     }
-    const result = await purchaseOrderService.bulkApprovePurchaseOrders(poIds, req.user.id, req.body?.remarks || null);
+    const result = await purchaseOrderService.bulkApprovePurchaseOrders(poIds, req.user.id, req.body?.remarks || null, req.body?.adminId || null);
     res.json(result);
   } catch (error) {
     next(error);

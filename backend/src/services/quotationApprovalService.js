@@ -101,7 +101,7 @@ const submitForApproval = async (quotationId, userId, remarks = null, existingCo
 };
 
 // Admin: PENDING_APPROVAL → REVIEWED + approval code. Does NOT create a Purchase Order.
-const approveQuotation = async (quotationId, userId, remarks = null) => {
+const approveQuotation = async (quotationId, userId, remarks = null, adminId = null, printSignature = true) => {
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -120,13 +120,15 @@ const approveQuotation = async (quotationId, userId, remarks = null) => {
       await connection.execute('UPDATE quotation_items SET is_selected = 1 WHERE quotation_id = ?', [quote.id]);
     }
 
+    // Admin Master person who approves (their signature is printed on the approved quotation PDF)
+    const approvedAdminId = await require('./adminMasterService').resolveApprover(adminId);
     const approvalCode = await generateApprovalCode(connection);
 
     await connection.execute(
       `UPDATE quotations
-       SET status = 'REVIEWED', approval_code = ?, approved_by = ?, approved_at = NOW(), approval_remarks = ?
+       SET status = 'REVIEWED', approval_code = ?, approved_by = ?, approved_admin_id = ?, print_approver_signature = ?, approved_at = NOW(), approval_remarks = ?
        WHERE id = ? AND status = 'PENDING_APPROVAL'`,
-      [approvalCode, userId || null, remarks || null, quote.id]
+      [approvalCode, userId || null, approvedAdminId, printSignature === false ? 0 : 1, remarks || null, quote.id]
     );
     await addHistory(connection, quote, 'APPROVED', userId, remarks || null, approvalCode);
 
@@ -236,7 +238,7 @@ const listApprovals = async ({ status = 'PENDING_APPROVAL', search = '' } = {}) 
             q.mr_id, mr.mr_number, q.rfq_id, q.rfq_group_id, q.client_name, q.project_name,
             q.total_amount, q.tax_amount, q.grand_total, q.gst_percentage, q.valid_until, q.received_pdf_path,
             q.approval_code, q.approval_remarks, q.approved_at, q.submitted_for_approval_at,
-            ua.username AS approved_by_name, us.username AS submitted_by_name,
+            COALESCE(am_appr.admin_name, ua.username) AS approved_by_name, us.username AS submitted_by_name,
             (SELECT COUNT(*) FROM quotation_items qi WHERE qi.quotation_id = q.id) AS items_count,
             (SELECT COUNT(*) FROM quotation_items qi WHERE qi.quotation_id = q.id AND qi.is_selected = 1) AS selected_items_count,
             (SELECT po.po_number FROM purchase_orders po WHERE po.quotation_id = q.id ORDER BY po.id DESC LIMIT 1) AS po_number,
@@ -245,7 +247,7 @@ const listApprovals = async ({ status = 'PENDING_APPROVAL', search = '' } = {}) 
      FROM quotations q
      LEFT JOIN vendors v ON v.id = q.vendor_id
      LEFT JOIN material_requests mr ON mr.id = q.mr_id
-     LEFT JOIN users ua ON ua.id = q.approved_by
+     LEFT JOIN users ua ON ua.id = q.approved_by LEFT JOIN admin_master am_appr ON am_appr.id = q.approved_admin_id
      LEFT JOIN users us ON us.id = q.submitted_for_approval_by
      WHERE ${where}
      ORDER BY COALESCE(q.submitted_for_approval_at, q.updated_at, q.created_at) DESC
@@ -273,11 +275,11 @@ const getHistory = async (quotationId) => {
 const getApprovalDetail = async (quotationId) => {
   const [[quote]] = await pool.query(
     `SELECT q.*, v.vendor_name, v.email AS vendor_email, mr.mr_number,
-            ua.username AS approved_by_name, us.username AS submitted_by_name
+            COALESCE(am_appr.admin_name, ua.username) AS approved_by_name, us.username AS submitted_by_name
      FROM quotations q
      LEFT JOIN vendors v ON v.id = q.vendor_id
      LEFT JOIN material_requests mr ON mr.id = q.mr_id
-     LEFT JOIN users ua ON ua.id = q.approved_by
+     LEFT JOIN users ua ON ua.id = q.approved_by LEFT JOIN admin_master am_appr ON am_appr.id = q.approved_admin_id
      LEFT JOIN users us ON us.id = q.submitted_for_approval_by
      WHERE q.id = ?`,
     [quotationId]

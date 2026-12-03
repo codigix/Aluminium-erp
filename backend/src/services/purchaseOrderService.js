@@ -2316,9 +2316,9 @@ const getPOMaterialRequests = async (filters = {}) => {
 
 // Approval is Admin-only and requires the PO to be PENDING_APPROVAL (see poApprovalService).
 // Same effects as before on approval: ORDERED, approved_by / approved_at, Material Request → PO_CREATED.
-const approvePurchaseOrder = async (poId, userId, remarks = null) => poApprovalService.approvePurchaseOrder(poId, userId, remarks);
+const approvePurchaseOrder = async (poId, userId, remarks = null, adminId = null, printSignature = true) => poApprovalService.approvePurchaseOrder(poId, userId, remarks, adminId, printSignature);
 
-const bulkApprovePurchaseOrders = async (poIds, userId, remarks = null) => poApprovalService.bulkApprovePurchaseOrders(poIds, userId, remarks);
+const bulkApprovePurchaseOrders = async (poIds, userId, remarks = null, adminId = null) => poApprovalService.bulkApprovePurchaseOrders(poIds, userId, remarks, adminId);
 
 const handleStoreAcceptance = async (poId, payload) => {
   const { status, notes, items } = payload;
@@ -2636,6 +2636,8 @@ const generatePurchaseOrderPDF = async (poId) => {
   const { getHostCompanyLogoBase64, getHostCompanySignatureBase64 } = require('../utils/hostCompanyLogoHelper');
   const logoBase64 = getHostCompanyLogoBase64(activeCompany);
   const signatureBase64 = getHostCompanySignatureBase64(activeCompany);
+  // Admin Master person who approved this PO: their authorized signature goes in the "Approved By" box
+  const approver = await require('./adminMasterService').getApproverForPdf(po.approved_admin_id, po.print_approver_signature !== 0 && po.print_approver_signature !== false);
 
   const htmlTemplate = `
 <!DOCTYPE html>
@@ -3222,8 +3224,9 @@ const generatePurchaseOrderPDF = async (poId) => {
               <div style="font-size: 8px; font-weight: bold; border-top: 1px dashed #555; padding-top: 3px; color: #000;">Prepared By</div>
             </td>
             <td style="width: 33.33%; border: 1.5px solid #000; border-left: none; padding: 6px; text-align: center; vertical-align: bottom;">
-              <div style="height: 35px;"></div>
-              <div style="font-size: 8px; font-weight: bold; border-top: 1px dashed #555; padding-top: 3px; color: #000;">Approved By</div>
+              <div style="height: 35px; display: flex; align-items: flex-end; justify-content: center;">{{#approverSignature}}<img src="{{approverSignature}}" style="max-height: 34px; max-width: 100%; object-fit: contain;" />{{/approverSignature}}</div>
+              <div style="font-size: 8px; font-weight: bold; border-top: 1px dashed #555; padding-top: 3px; color: #000;">Approved By{{#approverName}}: {{approverName}}{{/approverName}}</div>
+              {{#approverDesignation}}<div style="font-size: 7px; color: #444;">{{approverDesignation}}</div>{{/approverDesignation}}
             </td>
             <td style="width: 33.33%; border: 1.5px solid #000; border-left: none; padding: 6px; text-align: center; vertical-align: bottom;">
               <div style="font-size: 8.5px; font-weight: bold; margin-bottom: 25px; color: #000;">For {{hostCompanyName}}</div>
@@ -3337,6 +3340,9 @@ const generatePurchaseOrderPDF = async (poId) => {
     hostPAN,
     logoBase64,
     signatureBase64,
+    approverSignature: approver?.signature || null,
+    approverName: approver?.name || null,
+    approverDesignation: approver?.designation || null,
     created_by_name: activeCompany?.contact_person || po.updated_by || 'Rohit Kuchekar',
     created_by_mobile: activeCompany?.phone || '09823714674',
     created_by_phone: activeCompany?.telephone || '-',

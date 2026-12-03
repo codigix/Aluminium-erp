@@ -1401,6 +1401,8 @@ model purchase_orders {
   store_acceptance_notes                                                  String?                                  @db.Text
   mr_id                                                                   Int?
   approved_by                                                             Int?
+  approved_admin_id Int?
+  print_approver_signature Boolean @default(true)
   approved_at                                                             DateTime?                                @db.Timestamp(0)
   invoice_url                                                             String?                                  @db.VarChar(255)
   public_id                                                               String?                                  @unique(map: "public_id") @db.VarChar(100)
@@ -1740,6 +1742,8 @@ model quotations {
   approval_code             String?            @unique(map: "uq_quotations_approval_code") @db.VarChar(30)
   approval_remarks          String?            @db.Text
   approved_by               Int?
+  approved_admin_id Int?
+  print_approver_signature Boolean @default(true)
   approved_at               DateTime?          @db.DateTime(0)
   submitted_for_approval_by Int?
   submitted_for_approval_at DateTime?          @db.DateTime(0)
