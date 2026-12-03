@@ -1226,12 +1226,30 @@ const ProductionScheduling = () => {
     if (!name) return;
     run(async () => { await api('/downtime-reasons', { method: 'POST', body: { reason: name } }); setDt((d) => ({ ...d, reason: name })); }, 'Reason added');
   };
+  // Which machine / shift a downtime entry lands in (a night shift belongs to the day it starts: 2:38 AM on 03 Dec is
+  // Shift B of 02 Dec)
+  const downtimePlace = () => {
+    const abs = absOf(baseDate, `${dt.date} ${dt.start}`);
+    const w = shiftWindowOf(abs);
+    if (!w) return null;
+    const day = Math.floor(w.ws / DAY);
+    return { day, shift: w.shift, text: `${w.shift.name} of ${dateLabel(baseDate, day)}` };
+  };
   const addDowntime = () => {
     const startAt = `${dt.date} ${dt.start}`;
     const endDate = dt.end <= dt.start ? iso(addDays(dt.date, 1)) : dt.date;
+    const machineId = Number(dt.machineId || machines[0]?.id);
+    const place = downtimePlace();
     run(
-      () => api('/downtime', { method: 'POST', body: { machineId: Number(dt.machineId || machines[0]?.id), startAt, endAt: `${endDate} ${dt.end}`, reason: dt.reason || downtimeReasons[0] || '', planned: dt.planned } }),
-      'Downtime saved'
+      async () => {
+        await api('/downtime', { method: 'POST', body: { machineId, startAt, endAt: `${endDate} ${dt.end}`, reason: dt.reason || downtimeReasons[0] || '', planned: dt.planned } });
+        // open the Day plan on that shift so the saved downtime is visible straight away
+        if (place && place.day >= MIN_DAY_IDX) {
+          setDayIdx(place.day);
+          setShiftId(place.shift.id);
+        }
+      },
+      `Downtime saved on ${machineName(machineId)} — ${place ? place.text : startAt}, ${hm12(absOf(baseDate, startAt))}–${hm12(absOf(baseDate, `${endDate} ${dt.end}`))}`
     );
   };
 
@@ -1707,6 +1725,18 @@ const ProductionScheduling = () => {
                 <label>From<Time12 className="block" value={dt.start} onChange={(v) => setDt({ ...dt, start: v })} /></label>
                 <label>To<Time12 className="block" value={dt.end} onChange={(v) => setDt({ ...dt, end: v })} /></label>
               </div>
+              {(() => {
+                const place = downtimePlace();
+                const viewing = place && place.day === dayIdx && selShift && place.shift.id === selShift.id;
+                return place ? (
+                  <div className={`rounded-md px-2 py-1.5 text-[11px] ${viewing ? 'bg-slate-50 text-slate-600' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
+                    On <b>{machineName(Number(dt.machineId || machines[0]?.id))}</b> • falls in <b>{place.text}</b>
+                    {!viewing && ' — not the shift open in the Day plan (check AM / PM and the date)'}
+                  </div>
+                ) : (
+                  <div className="rounded-md px-2 py-1.5 text-[11px] bg-amber-50 text-amber-800 border border-amber-200">This time is outside every shift.</div>
+                );
+              })()}
               <div className="flex gap-1">
                 <button onClick={() => setDt({ ...dt, planned: true })} className={`flex-1 h-8 rounded-md border text-[11px] ${dt.planned ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium' : 'border-slate-200'}`}>Scheduled</button>
                 <button onClick={() => setDt({ ...dt, planned: false })} className={`flex-1 h-8 rounded-md border text-[11px] ${!dt.planned ? 'bg-rose-50 border-rose-300 text-rose-800 font-medium' : 'border-slate-200'}`}>Breakdown</button>
