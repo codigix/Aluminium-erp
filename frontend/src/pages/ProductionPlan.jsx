@@ -573,8 +573,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
           const data = await response.json();
           successToast(data.message || 'Work orders created successfully');
           setConfigModalOpen(false);
-          // Navigate to the work order list
-          navigate(`${deptPrefix}/work-order`);
+          // stay on the Production Plan page (no redirect); refresh the list so it shows the new work orders
+          await fetchPlans();
         } else {
           const error = await response.json();
           errorToast(error.error || 'Failed to create work orders');

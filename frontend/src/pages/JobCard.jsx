@@ -908,7 +908,7 @@ const JobCard = () => {
     try {
       const result = await Swal.fire({
         title: 'Reset Queue?',
-        text: 'Are you sure you want to delete all Job Cards? This action cannot be undone.',
+        text: 'Are you sure you want to delete all Job Cards? The Work Orders they belong to will be deleted too (with their material issues), and the production plans go back to Pending. This action cannot be undone.',
         icon: 'warning',
         showCancelButton: true,
         confirmButtonColor: '#e11d48',
@@ -920,7 +920,8 @@ const JobCard = () => {
       if (result.isConfirmed) {
         setResettingQueue(true);
         const token = localStorage.getItem('authToken');
-        const response = await fetch(`${API_BASE}/job-cards/delete-all`, {
+        // deletes all job cards and their work orders together (same routine as the Work Order page's Reset Queue)
+        const response = await fetch(`${API_BASE}/work-orders/delete-all`, {
           method: 'DELETE',
           headers: {
             'Authorization': `Bearer ${token}`,
@@ -930,8 +931,9 @@ const JobCard = () => {
 
         if (response.ok) {
           const resData = await response.json();
-          successToast(resData.message || 'All job cards deleted successfully');
+          successToast(resData.message || 'All job cards and work orders deleted successfully');
           await fetchJobCards();
+          await fetchWorkOrders();
         } else {
           const errData = await response.json().catch(() => ({}));
           errorToast(errData.error || errData.message || 'Failed to delete job cards');
@@ -7405,7 +7407,7 @@ const JobCard = () => {
                 onClick={handleResetQueue}
                 disabled={resettingQueue || jobCards.length === 0}
                 className="flex items-center gap-2 p-2 text-rose-600 hover:bg-rose-50 rounded transition-all text-xs disabled:opacity-50"
-                title="Delete all Job Cards"
+                title="Delete all Job Cards and their Work Orders"
               >
                 <Trash2 className={`w-4 h-4 ${resettingQueue ? 'animate-spin' : ''}`} />
                 {resettingQueue ? 'Resetting...' : 'Reset Queue'}

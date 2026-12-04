@@ -77,9 +77,11 @@ const getBoard = async () => {
             DATE_FORMAT(j.baseline_end, '%Y-%m-%d %H:%i') AS baseline_end,
             DATE_FORMAT(j.actual_start, '%Y-%m-%d %H:%i') AS actual_start,
             DATE_FORMAT(j.actual_end, '%Y-%m-%d %H:%i') AS actual_end,
-            j.actual_operator_id
+            j.actual_operator_id,
+            ppi.item_code AS plan_item_code
      FROM prod_schedule_jobs j
      LEFT JOIN work_orders w ON w.id = j.work_order_id
+     LEFT JOIN production_plan_items ppi ON ppi.id = w.production_plan_item_id
      WHERE j.status <> 'DONE'
         OR j.updated_at >= DATE_SUB(NOW(), INTERVAL 2 DAY)
         OR j.actual_end >= DATE_SUB(NOW(), INTERVAL 30 DAY)
@@ -90,6 +92,7 @@ const getBoard = async () => {
     workOrderId: j.work_order_id,
     woNumber: j.wo_number || '',
     part: j.item_code,
+    partCode: j.plan_item_code || '', // part code of the production plan item (shown on the timeline)
     partName: j.part_name || '',
     operation: j.operation_name,
     executionType: j.execution_type,
@@ -577,6 +580,28 @@ const updateJob = async (id, data) => {
     if (!(Number(data.qty) > 0)) throw fail('Quantity must be greater than zero');
     sets.push('qty = ?');
     params.push(Number(data.qty));
+  }
+  // Edit a planned job: its setup name (e.g. "Milling · Setup 1"), time per piece, setup time and the fixed start time
+  if ('operation' in data) {
+    const name = String(data.operation || '').trim().slice(0, 150);
+    if (!name) throw fail('Operation name is required');
+    sets.push('operation_name = ?');
+    params.push(name);
+  }
+  if ('cycleMin' in data) {
+    if (!(Number(data.cycleMin) >= 0)) throw fail('Time per piece must be zero or more');
+    sets.push('cycle_min = ?');
+    params.push(Number(data.cycleMin));
+  }
+  if ('setupMin' in data) {
+    if (!(Number(data.setupMin) >= 0)) throw fail('Setup time must be zero or more');
+    sets.push('setup_min = ?');
+    params.push(Number(data.setupMin));
+  }
+  if ('fixedStart' in data) {
+    if (data.fixedStart && !DATETIME_RE.test(String(data.fixedStart))) throw fail('Start time must be YYYY-MM-DD HH:MM');
+    sets.push('fixed_start = ?');
+    params.push(data.fixedStart || null);
   }
   if ('actualMin' in data) {
     if (data.actualMin !== null && !(Number(data.actualMin) >= 0)) throw fail('Actual minutes must be zero or more');
