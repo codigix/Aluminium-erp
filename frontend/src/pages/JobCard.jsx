@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useLayoutEffect } from 're
 import { useSearchParams, useNavigate, useLocation } from 'react-router-dom';
 import { Card, Modal, FormControl, StatusBadge, SearchableSelect, Tabs, Button, DataTable } from '../components/ui.jsx';
 import DrawingPreviewModal from '../components/DrawingPreviewModal.jsx';
+import JobCardProductionPanel from '../components/JobCardProductionPanel.jsx';
 import {
   ClipboardList, Activity, CheckCircle, TrendingUp, Calendar,
   Play, Check, Edit2, Trash2, Filter, Plus, X, Pause, Square,
@@ -1353,6 +1354,32 @@ const JobCard = () => {
   const [activeTab, setActiveTab] = useState('time');
   const [viewTab, setViewTab] = useState('timeline');
   const [viewingJobCard, setViewingJobCard] = useState(null);
+
+  // What Production Scheduling has recorded per job card (view only, refreshed every 15 s)
+  const [schedSync, setSchedSync] = useState({});
+  const [schedSyncError, setSchedSyncError] = useState('');
+  useEffect(() => {
+    let alive = true;
+    const loadSync = async () => {
+      if (document.hidden) return; // nothing to refresh while the tab is in the background
+      try {
+        const token = localStorage.getItem('authToken');
+        const res = await fetch(`${API_BASE}/job-cards/scheduling-sync`, { headers: { Authorization: `Bearer ${token}` } });
+        if (!alive) return;
+        if (res.ok) {
+          setSchedSync(await res.json());
+          setSchedSyncError('');
+        } else {
+          setSchedSyncError(`HTTP ${res.status}`);
+        }
+      } catch (e) {
+        if (alive) setSchedSyncError('no connection');
+      }
+    };
+    loadSync();
+    const timer = setInterval(loadSync, 30000);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
 
   const workOrderOperations = useMemo(() => {
     if (!selectedJC && !viewingJobCard) return [];
@@ -6736,8 +6763,11 @@ const JobCard = () => {
         const received = precedingJC
           ? parseFloat(precedingJC.transferred_qty || 0)
           : (target + rework);
-        const produced = parseFloat(row.produced_qty || 0);
-        const accepted = parseFloat(row.accepted_qty || 0);
+        // pieces made according to Production Scheduling (shift entries / Done), when the operation is scheduled
+        const schedProduced = schedSync[row.id] ? Number(schedSync[row.id].producedQty) || 0 : 0;
+        const produced = Math.max(parseFloat(row.produced_qty || 0), schedProduced);
+        const acceptedQty = parseFloat(row.accepted_qty || 0);
+        const accepted = Math.max(acceptedQty, schedProduced);
         const rejected = parseFloat(row.rejected_qty || 0);
         const left = Math.max(0, target - accepted);
 
@@ -6841,10 +6871,20 @@ const JobCard = () => {
         return (
           <div className="flex flex-col">
             <span className={`text-xs  ${isSubcontract ? 'text-purple-600 ' : 'text-slate-900'}`}>
-              {isSubcontract ? 'Subcontract' : (val || 'N/A')}
+              {isSubcontract ? 'Subcontract' : (val || (schedSync[row.id]?.machines || []).join(', ') || 'N/A')}
             </span>
             {!isSubcontract && (() => {
               const m = getMachineState(row, jobCards);
+
+              if (m.status === "NOT_ASSIGNED" && (schedSync[row.id]?.machines || []).length > 0) {
+                // the machine is planned on the Production Scheduling page
+                return (
+                  <span className="flex items-center gap-1 mt-0.5">
+                    <span className="w-1.5 h-1.5 bg-blue-400 rounded"></span>
+                    <span className="text-xs text-blue-600">Scheduled</span>
+                  </span>
+                );
+              }
 
               if (m.status === "NOT_ASSIGNED") {
                 return (
@@ -6917,7 +6957,8 @@ const JobCard = () => {
                   const vendorMatch = vendors.find(v => String(v.id) === String(row.vendor_id));
                   return vendorMatch ? vendorMatch.vendor_name : (row.vendor_name || 'Unassigned Vendor');
                 }
-                return val || 'Unassigned';
+                // no operator on the job card: show the one allocated on the Production Scheduling page
+                return val || (schedSync[row.id]?.operators || []).join(', ') || 'Unassigned';
               })()}
             </span>
           </div>
@@ -6946,9 +6987,22 @@ const JobCard = () => {
                 );
               })()}
             </div>
-          ) : (!row.start_time || !row.end_time) && (
-            <span className="text-xs text-slate-400 mt-0.5 italic ">No Time Logged</span>
-          )}
+          ) : (!row.start_time || !row.end_time) && (() => {
+            // time from Production Scheduling: how long a finished operation took, or what has been worked so far
+            const sc = schedSync[row.id];
+            if (sc && sc.actualMin > 0) {
+              const fmt = (m) => (m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`);
+              return (
+                <div className="mt-0.5 text-[11px] leading-tight">
+                  <span className={`font-semibold ${sc.status === 'DONE' ? 'text-emerald-600' : 'text-indigo-600'}`}>
+                    {sc.status === 'DONE' ? 'Completed in' : 'Worked'} {fmt(sc.actualMin)}
+                  </span>
+                  {sc.plannedMin > 0 && <div className="text-slate-400">Planned {fmt(sc.plannedMin)}</div>}
+                </div>
+              );
+            }
+            return <span className="text-xs text-slate-400 mt-0.5 italic ">No Time Logged</span>;
+          })()}
         </div>
       )
     },
@@ -7127,8 +7181,13 @@ const JobCard = () => {
         const [modeText, modeCls] = isShipmentOp(row)
           ? ['Dispatch', 'bg-emerald-50 text-emerald-700 border-emerald-200']
           : (isSub ? ['Outsource', 'bg-amber-50 text-amber-700 border-amber-200'] : ['In-house', 'bg-blue-50 text-blue-700 border-blue-200']);
+        // status from Production Scheduling (shown while the job card itself is still Pending)
+        const schedStatus = row.status === 'PENDING' || !row.status ? schedSync[row.id]?.status : null;
         const [statusText, statusCls] = row.is_assembly_waiting
           ? ['Waiting for Components', 'bg-rose-50 text-rose-600 border-rose-200']
+          : schedStatus === 'RUNNING' ? ['Running', 'bg-emerald-50 text-emerald-700 border-emerald-200']
+          : schedStatus === 'HOLD' ? ['On Hold', 'bg-amber-50 text-amber-700 border-amber-200']
+          : schedStatus === 'DONE' ? ['Completed', 'bg-emerald-50 text-emerald-700 border-emerald-200']
           : row.status === 'IN_PROGRESS' ? ['In-Progress', 'bg-amber-50 text-amber-700 border-amber-200']
             : row.status === 'COMPLETED' ? ['Completed', 'bg-emerald-50 text-emerald-700 border-emerald-200']
               : [row.status ? row.status.charAt(0) + row.status.slice(1).toLowerCase().replace(/_/g, ' ') : 'Pending', 'bg-slate-50 text-slate-600 border-slate-200'];
@@ -7136,7 +7195,7 @@ const JobCard = () => {
           <div className="flex flex-col gap-1">
             <span className="text-xs font-semibold text-slate-900 leading-tight">{val}</span>
             <div className="flex flex-wrap items-center gap-1">
-              <span className={`text-[10px] px-1.5 py-0.5 rounded border ${statusCls}`}>{statusText}</span>
+              <span className={`text-[11px] font-bold ${statusCls.split(' ').filter((c) => c.startsWith('text-')).join(' ')}`}>{statusText}</span>
               <span className={`text-[10px] px-1.5 py-0.5 rounded border ${modeCls}`}>{modeText}</span>
             </div>
           </div>
@@ -7157,9 +7216,8 @@ const JobCard = () => {
         </div>
       )
     },
-    { ...jcColByKey.cycle_time, label: 'Time & Cost', width: '11%', className: 'whitespace-nowrap' },
-    { ...jcColByKey.workstation_name, width: '10%' },
-    { ...jcColByKey.operator_name, label: 'Assignee', width: '12%' },
+    { ...jcColByKey.workstation_name, width: '14%' },
+    { ...jcColByKey.operator_name, label: 'Assignee', width: '18%' },
     { ...jcColByKey.actions, width: '14%', className: 'text-right [&>div]:flex-wrap [&>div]:gap-y-1' }
   ].filter(c => c && c.key);
 
@@ -7527,6 +7585,9 @@ const JobCard = () => {
                 </div>
               );
             })()}
+
+            {/* Production Scheduling data of this operation (view only; entries are made on the Production Scheduling page) */}
+            <JobCardProductionPanel jobCardId={viewingJobCard.id} />
 
             {/* Tabs */}
             <Tabs

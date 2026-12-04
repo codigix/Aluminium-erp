@@ -60,6 +60,8 @@ Related fixes outside this page are listed at the end.
 * **Job Card → Reset Queue** deletes the job cards **and** their work orders (`/work-orders/delete-all`).
 * **Production Plan → Create work orders** does **not** redirect to the work-order page; the plan list is refreshed instead.
 
+* **Job Card → View (eye icon)** shows Production Scheduling data of the operation (`JobCardProductionPanel`, API `GET /job-cards/:id/scheduling-sync`). It is **read-only**: production entries are made only on the Production Scheduling page; the Job Card never creates or copies them. Match = work order + operation name (setups are `<operation> · Setup N`). Produced = shift entries (a Done job = its full quantity; setups of one operation use the slowest setup). Accepted / Rework come from the existing quality entries of the job card. The Production Scheduling page and its service were not changed for this.
+
 ## 7. Working agreement
 
 * Minimal, scoped changes; no change to existing workflow, calculations or historical records.

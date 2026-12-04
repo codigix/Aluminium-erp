@@ -2611,7 +2611,294 @@ const syncReworkQuantities = async (workOrderId, connection) => {
   }
 };
 
+/*
+ * Production Scheduling data for ONE job card operation (read-only).
+ *
+ * Production is created and managed only on the Production Scheduling page; this just reads what is saved there
+ * (prod_schedule_jobs + prod_job_shift_logs) and matches it to the job card by work order + operation name
+ * (setups of an operation are saved as "<operation> · Setup N"). Nothing is copied or written, so there is no
+ * duplicate entry, and a shift entry that is saved, edited or deleted on the scheduling page shows here at once.
+ * Job card quantities (accepted / rework) stay as the existing quality workflow keeps them.
+ */
+const SETUP_SUFFIX_RE = /[\s·\-–—|:]*setup\s*(\d+)\s*$/i;
+const normOp = (v) => String(v || '').trim().toLowerCase();
+
+const SYNC_JC_SQL = `SELECT jc.id, jc.work_order_id, jc.planned_qty, jc.produced_qty, jc.accepted_qty, jc.rejected_qty, jc.rework_qty, jc.status,
+            jc.operation_name AS jc_op, o.operation_name AS master_op, wo.item_code, wo.wo_number
+     FROM job_cards jc
+     JOIN work_orders wo ON wo.id = jc.work_order_id
+     LEFT JOIN operations o ON o.id = jc.operation_id`;
+
+// Everything the scheduling tables hold, read ONCE (a handful of queries, however many job cards are asked for)
+const loadSyncCtx = async () => {
+  const [allJobs] = await pool.query(
+    `SELECT j.id, j.work_order_id, j.item_code, j.operation_name, j.execution_type, j.workstation_id, j.operator_id, j.actual_operator_id,
+            j.qty, j.setup_min, j.cycle_min, j.actual_min, j.worked_min, j.status, j.is_urgent,
+            DATE_FORMAT(j.baseline_start, '%Y-%m-%d %H:%i') AS baseline_start,
+            DATE_FORMAT(j.baseline_end, '%Y-%m-%d %H:%i') AS baseline_end,
+            DATE_FORMAT(j.actual_start, '%Y-%m-%d %H:%i') AS actual_start,
+            DATE_FORMAT(j.actual_end, '%Y-%m-%d %H:%i') AS actual_end,
+            w.workstation_name
+     FROM prod_schedule_jobs j
+     LEFT JOIN workstations w ON w.id = j.workstation_id
+     ORDER BY j.id ASC`
+  );
+  let logs = [];
+  if (allJobs.length) {
+    [logs] = await pool.query(
+      `SELECT l.id, l.job_id, l.workstation_id, l.operator_id, l.shift_id, l.minutes_worked, l.note, l.planned_qty, l.actual_qty,
+              l.downtime_min, l.downtime_reason,
+              DATE_FORMAT(l.start_at, '%Y-%m-%d %H:%i') AS start_at,
+              DATE_FORMAT(l.end_at, '%Y-%m-%d %H:%i') AS end_at,
+              s.shift_name, w.workstation_name
+       FROM prod_job_shift_logs l
+       LEFT JOIN prod_shifts s ON s.id = l.shift_id
+       LEFT JOIN workstations w ON w.id = l.workstation_id
+       ORDER BY l.start_at ASC, l.id ASC`
+    );
+  }
+  const [shiftRows] = await pool.query('SELECT id, shift_name, start_time, end_time FROM prod_shifts ORDER BY start_time ASC');
+  // Operator allocated to the machine per shift on the scheduling page (used when a job has no operator of its own)
+  const [shiftOps] = await pool.query('SELECT workstation_id, user_id FROM prod_shift_operators WHERE user_id IS NOT NULL ORDER BY shift_id ASC');
+  // Operator chosen for one job in one shift (the "Operator · Shift A" box in the job popup of the scheduling page)
+  const [jobShiftOps] = await pool.query('SELECT job_id, operator_id FROM prod_job_shift_operators WHERE operator_id IS NOT NULL');
+  const opIds = [
+    ...new Set(
+      [...logs.map((l) => l.operator_id), ...allJobs.map((j) => j.actual_operator_id || j.operator_id), ...shiftOps.map((r) => r.user_id), ...jobShiftOps.map((r) => r.operator_id)].filter(Boolean)
+    )
+  ];
+  const opName = {};
+  if (opIds.length) {
+    const [users] = await pool.query(
+      `SELECT id, COALESCE(NULLIF(TRIM(CONCAT_WS(' ', first_name, last_name)), ''), username) AS name FROM users WHERE id IN (?)`,
+      [opIds]
+    );
+    users.forEach((u) => { opName[u.id] = u.name; });
+  }
+  return { allJobs, logs, shiftRows, shiftOps, jobShiftOps, opName };
+};
+
+const buildSync = (jc, ctx) => {
+  const { allJobs, logs: allLogs, shiftRows, shiftOps: allShiftOps, jobShiftOps: allJobShiftOps, opName } = ctx;
+  const opNames = [...new Set([normOp(jc.jc_op), normOp(jc.master_op)].filter(Boolean))];
+  const jobs = allJobs
+    .filter((j) => j.work_order_id === jc.work_order_id || (j.work_order_id === null && j.item_code === jc.item_code))
+    .map((j) => {
+      const m = String(j.operation_name || '').match(SETUP_SUFFIX_RE);
+      return { ...j, setupNo: m ? Number(m[1]) : 0, baseOp: normOp(String(j.operation_name || '').replace(SETUP_SUFFIX_RE, '')) };
+    })
+    .filter((j) => opNames.includes(j.baseOp) || opNames.includes(normOp(j.operation_name)));
+
+  const plannedQtyCard = Number(jc.planned_qty) || 0;
+  const base = {
+    linked: false,
+    operation: jc.master_op || jc.jc_op,
+    status: null,
+    summary: {
+      plannedQty: plannedQtyCard,
+      producedQty: Number(jc.produced_qty) || 0,
+      acceptedQty: Number(jc.accepted_qty) || 0,
+      reworkQty: Number(jc.rework_qty) || 0,
+      remainingQty: Math.max(plannedQtyCard - (Number(jc.produced_qty) || 0), 0),
+      progressPct: plannedQtyCard > 0 ? Math.min(Math.round(((Number(jc.produced_qty) || 0) / plannedQtyCard) * 100), 100) : 0,
+      plannedMin: 0,
+      actualMin: 0,
+      varianceMin: 0,
+      source: 'jobcard'
+    },
+    setups: [],
+    history: []
+  };
+  if (!jobs.length) return base;
+
+  const jobIds = new Set(jobs.map((j) => j.id));
+  const wsIds = new Set(jobs.map((j) => j.workstation_id).filter(Boolean));
+  const logs = allLogs.filter((l) => jobIds.has(l.job_id));
+  const shiftOps = allShiftOps.filter((r) => wsIds.has(r.workstation_id));
+  const jobShiftOps = allJobShiftOps.filter((r) => jobIds.has(r.job_id));
+  // shift of a time of day (a shift may cross midnight)
+  const shiftNameAt = (dt) => {
+    const t = String(dt || '').slice(11, 16);
+    const hit = shiftRows.find((s) => {
+      const a = String(s.start_time).slice(0, 5);
+      const b = String(s.end_time).slice(0, 5);
+      return a <= b ? t >= a && t < b : t >= a || t < b;
+    });
+    return hit ? hit.shift_name : '';
+  };
+
+  const history = [];
+  const setups = jobs.map((j) => {
+    const jobLogs = logs.filter((l) => l.job_id === j.id);
+    const qty = Number(j.qty) || 0;
+    const done = j.status === 'DONE';
+    const loggedQty = jobLogs.reduce((s, l) => s + (l.actual_qty === null ? 0 : Number(l.actual_qty)), 0);
+    // A finished job produced its whole quantity; otherwise what its shift entries recorded
+    const producedQty = done ? qty : Math.min(loggedQty, qty);
+    const plannedMin = (Number(j.setup_min) || 0) + qty * (Number(j.cycle_min) || 0);
+    const actualMin = done && j.actual_min !== null ? Number(j.actual_min) : Number(j.worked_min) || 0;
+    // who works this setup: its own operator, the operators of its shift entries, else the machine's shift operator
+    const ownIds = [j.actual_operator_id, ...jobLogs.map((l) => l.operator_id), ...jobShiftOps.filter((r) => r.job_id === j.id).map((r) => r.operator_id), j.operator_id].filter(Boolean);
+    const operatorIds = ownIds.length ? ownIds : shiftOps.filter((r) => r.workstation_id === j.workstation_id).map((r) => r.user_id);
+    const operators = [...new Set(operatorIds.map((id) => opName[id]).filter(Boolean))];
+
+    jobLogs.forEach((l) => {
+      const own = l.actual_qty === null ? null : Number(l.actual_qty);
+      // the closing entry of a finished job has no quantity of its own: it produced the rest
+      const rest = done && own === null ? Math.max(qty - loggedQty, 0) : own;
+      history.push({
+        key: `log-${l.id}`,
+        jobId: j.id,
+        setupNo: j.setupNo,
+        shift: l.shift_name || shiftNameAt(l.start_at),
+        machine: l.workstation_name || j.workstation_name || '',
+        operator: opName[l.operator_id] || '',
+        startAt: l.start_at,
+        endAt: l.end_at,
+        producedQty: rest,
+        acceptedQty: null, // shift entries do not store accepted / rework: those come from quality entries
+        reworkQty: null,
+        minutes: Number(l.minutes_worked) || 0,
+        downtimeMin: Number(l.downtime_min) || 0,
+        downtimeReason: l.downtime_reason || '',
+        remarks: l.note || '',
+        status: j.status,
+        derived: false
+      });
+    });
+    // finished in one go (no shift entry): show the job's own actual start / end
+    if (!jobLogs.length && done && j.actual_start && j.actual_end) {
+      history.push({
+        key: `job-${j.id}`,
+        jobId: j.id,
+        setupNo: j.setupNo,
+        shift: shiftNameAt(j.actual_start),
+        machine: j.workstation_name || '',
+        operator: opName[j.actual_operator_id || j.operator_id] || '',
+        startAt: j.actual_start,
+        endAt: j.actual_end,
+        producedQty: qty,
+        acceptedQty: null,
+        reworkQty: null,
+        minutes: actualMin,
+        downtimeMin: 0,
+        downtimeReason: '',
+        remarks: '',
+        status: j.status,
+        derived: true
+      });
+    }
+    return {
+      jobId: j.id,
+      setupNo: j.setupNo,
+      operation: j.operation_name,
+      machine: j.workstation_name || '',
+      operators,
+      status: j.status,
+      isUrgent: !!j.is_urgent,
+      qty,
+      producedQty,
+      plannedMin,
+      actualMin,
+      plannedStart: j.baseline_start,
+      plannedEnd: j.baseline_end,
+      actualStart: j.actual_start,
+      actualEnd: j.actual_end
+    };
+  });
+  history.sort((a, b) => String(a.startAt).localeCompare(String(b.startAt)));
+
+  // Status of the operation: Done when every setup is done; Running while anything is running or partly done; Hold; else Pending
+  const sts = setups.map((s) => s.status);
+  const status = sts.every((s) => s === 'DONE')
+    ? 'DONE'
+    : sts.includes('RUNNING')
+      ? 'RUNNING'
+      : sts.includes('HOLD')
+        ? 'HOLD'
+        : sts.includes('DONE') || setups.some((s) => s.producedQty > 0 || s.actualMin > 0)
+          ? 'RUNNING'
+          : 'PENDING';
+
+  // Setups of one operation work on the same pieces: the operation has produced what its slowest setup has produced
+  const plannedQty = plannedQtyCard || Math.max(...setups.map((s) => s.qty));
+  const producedQty = Math.min(...setups.map((s) => s.producedQty));
+  const plannedMin = setups.reduce((s, x) => s + x.plannedMin, 0);
+  const actualMin = setups.reduce((s, x) => s + x.actualMin, 0);
+  return {
+    linked: true,
+    operation: base.operation,
+    status,
+    summary: {
+      plannedQty,
+      producedQty,
+      acceptedQty: base.summary.acceptedQty,
+      reworkQty: base.summary.reworkQty,
+      remainingQty: Math.max(plannedQty - producedQty, 0),
+      progressPct: plannedQty > 0 ? Math.min(Math.round((producedQty / plannedQty) * 100), 100) : 0,
+      plannedMin: Math.round(plannedMin),
+      actualMin: Math.round(actualMin),
+      varianceMin: Math.round(actualMin - plannedMin),
+      source: 'scheduling'
+    },
+    setups,
+    history
+  };
+};
+
+const getSchedulingSync = async (idOrPublic) => {
+  const isUuid = typeof idOrPublic === 'string' && idOrPublic.length === 36;
+  const [[jc]] = await pool.query(`${SYNC_JC_SQL} WHERE ${isUuid ? 'jc.public_id' : 'jc.id'} = ?`, [idOrPublic]);
+  if (!jc) {
+    const error = new Error('Job card not found');
+    error.status = 404;
+    throw error;
+  }
+  return buildSync(jc, await loadSyncCtx());
+};
+
+// Scheduling status / progress for every job card that has scheduled jobs (used by the Job Card list), keyed by job card id.
+// A fixed number of queries (not one set per job card), so the list stays fast.
+const getSchedulingSyncAll = async () => {
+  const ctx = await loadSyncCtx();
+  if (!ctx.allJobs.length) return {};
+  // ids / codes are compared as parameters (not column to column) so different table collations cannot clash
+  const woIds = [...new Set(ctx.allJobs.map((j) => j.work_order_id).filter(Boolean))];
+  const codes = [...new Set(ctx.allJobs.filter((j) => j.work_order_id === null && j.item_code).map((j) => j.item_code))];
+  const [cards] = await pool.query(
+    `${SYNC_JC_SQL} WHERE (? AND jc.work_order_id IN (?)) OR (? AND wo.item_code IN (?))`,
+    [woIds.length ? 1 : 0, woIds.length ? woIds : [0], codes.length ? 1 : 0, codes.length ? codes : ['']]
+  );
+  const out = {};
+  for (const c of cards) {
+    let r;
+    try {
+      r = buildSync(c, ctx);
+    } catch (e) {
+      console.error(`scheduling sync failed for job card ${c.id}:`, e.message);
+      continue;
+    }
+    if (r.linked) {
+      out[c.id] = {
+        status: r.status,
+        plannedQty: r.summary.plannedQty,
+        producedQty: r.summary.producedQty,
+        remainingQty: r.summary.remainingQty,
+        progressPct: r.summary.progressPct,
+        plannedMin: r.summary.plannedMin,
+        actualMin: r.summary.actualMin,
+        setups: r.setups.length,
+        machines: [...new Set(r.setups.map((x) => x.machine).filter(Boolean))],
+        operators: [...new Set(r.setups.flatMap((x) => x.operators || []))]
+      };
+    }
+  }
+  return out;
+};
+
 module.exports = {
+  getSchedulingSyncAll,
+  getSchedulingSync,
   listJobCards,
   createJobCard,
   updateJobCardProgress,

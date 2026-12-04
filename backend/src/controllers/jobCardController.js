@@ -215,6 +215,23 @@ const getJobCardDetails = async (req, res) => {
   }
 };
 
+// Production Scheduling shift entries / status of one job card operation (read-only)
+const getSchedulingSync = async (req, res) => {
+  try {
+    res.json(await jobCardService.getSchedulingSync(req.params.id));
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message });
+  }
+};
+
+const getSchedulingSyncAll = async (req, res) => {
+  try {
+    res.json(await jobCardService.getSchedulingSyncAll());
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
 const getActiveAllocations = async (req, res) => {
   try {
     const allocations = await jobCardService.getActiveAllocations();
@@ -246,5 +263,7 @@ module.exports = {
   sendVendorReceiptToPayment,
   downloadQualityReport,
   getJobCardDetails,
+  getSchedulingSync,
+  getSchedulingSyncAll,
   getActiveAllocations
 };
