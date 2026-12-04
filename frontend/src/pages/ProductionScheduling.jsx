@@ -727,7 +727,7 @@ const ProductionScheduling = () => {
               cur = u.end;
             });
             if (remaining > 0) segs.push({ s: cur, e: cur + remaining });
-            if (shift || segs.length > 1) p = { start: s0, end: segs[segs.length - 1].e, segs, dur: p.dur };
+            if (shift || segs.length > 1) p = { start: s0, end: segs.length ? segs[segs.length - 1].e : s0, segs, dur: p.dur };
           }
         }
         const planned = plannedMinOf(j);
