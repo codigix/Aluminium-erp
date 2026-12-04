@@ -247,7 +247,7 @@ const btnPrimary = 'h-8 px-3 text-xs rounded-md bg-indigo-600 text-white hover:b
 const btnGhost = 'h-8 px-2.5 text-xs rounded-md border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center gap-1';
 
 // Minutes box: type 0–59 (saved when you leave the box or press Enter); arrow keys step by 1
-const MinuteInput = ({ value, onChange }) => {
+const MinuteInput = ({ value, onChange, live = false }) => {
   const [draft, setDraft] = useState(null);
   const commit = () => {
     if (draft === null) return;
@@ -265,7 +265,15 @@ const MinuteInput = ({ value, onChange }) => {
       className={`${inputCls} w-11 text-center`}
       value={draft ?? String(value).padStart(2, '0')}
       onFocus={(e) => e.target.select()}
-      onChange={(e) => setDraft(e.target.value.replace(/\D/g, '').slice(0, 2))}
+      onChange={(e) => {
+        const v = e.target.value.replace(/\D/g, '').slice(0, 2);
+        // live: once both digits are typed the value is used at once (no need to click outside)
+        if (live && v !== '') {
+          // every digit counts at once ("5" = 05); a second digit finishes the entry
+          onChange(Math.min(Number(v), 59));
+          setDraft(v.length === 2 ? null : v);
+        } else setDraft(v);
+      }}
       onBlur={commit}
       onKeyDown={(e) => {
         if (e.key === 'Enter') { e.preventDefault(); commit(); }
@@ -277,7 +285,7 @@ const MinuteInput = ({ value, onChange }) => {
 };
 
 // 12-hour time picker (hour, minute, AM/PM): value and onChange use 'HH:MM' (24-hour) like a time input
-const Time12 = ({ value, onChange, className = '' }) => {
+const Time12 = ({ value, onChange, className = '', live = false }) => {
   const [h = '08', m = '00'] = String(value || '08:00').split(':');
   const h24 = Number(h) || 0;
   const pm = h24 >= 12;
@@ -294,7 +302,7 @@ const Time12 = ({ value, onChange, className = '' }) => {
       </select>
       <span className="text-slate-400">:</span>
       {/* minutes: type them (00–59) instead of a long 60-item list */}
-      <MinuteInput value={m} onChange={(nm) => emit(h12, nm, pm)} />
+      <MinuteInput value={m} live={live} onChange={(nm) => emit(h12, nm, pm)} />
       <select className={sel} value={pm ? 'PM' : 'AM'} onChange={(e) => emit(h12, m, e.target.value === 'PM')}>
         <option value="AM">AM</option>
         <option value="PM">PM</option>
@@ -304,12 +312,12 @@ const Time12 = ({ value, onChange, className = '' }) => {
 };
 
 // Date + 12-hour time: value and onChange use 'YYYY-MM-DDTHH:MM' like a datetime-local input
-const DateTime12 = ({ value, onChange }) => {
+const DateTime12 = ({ value, onChange, live = false }) => {
   const [d = '', t = '08:00'] = String(value || '').split('T');
   return (
     <span className="flex items-center gap-1.5 flex-wrap">
       <input type="date" className={inputCls} value={d} onChange={(e) => e.target.value && onChange(`${e.target.value}T${t || '08:00'}`)} />
-      <Time12 value={t} onChange={(nt) => d && onChange(`${d}T${nt}`)} />
+      <Time12 value={t} live={live} onChange={(nt) => d && onChange(`${d}T${nt}`)} />
     </span>
   );
 };
@@ -501,6 +509,8 @@ const ProductionScheduling = () => {
   const [finishAt, setFinishAt] = useState('');
   const [finishDown, setFinishDown] = useState(''); // downtime minutes entered in "Job finished?"
   const [finishReason, setFinishReason] = useState('');
+  const [finishDownFrom, setFinishDownFrom] = useState(''); // optional downtime start ('YYYY-MM-DDTHH:MM')
+  const [finishDownTo, setFinishDownTo] = useState(''); // optional downtime end
   const [shiftOpen, setShiftOpen] = useState(false);
   const [kpiOpen, setKpiOpen] = useState(true); // summary cards shown / collapsed (display only)
   const [editJob, setEditJob] = useState(null); // small "edit planned job" box: { id, qty, machineId, operatorId }
@@ -714,7 +724,19 @@ const ProductionScheduling = () => {
             .map((u) => actual[u.id])
             .sort((x, y) => x.start - y.start);
           if (ug.length) {
-            const shift = ug.filter((u) => u.start <= p.start).reduce((sum, u) => sum + (u.end - u.start), 0);
+            // urgent jobs that start at or before the (already pushed) start push it again: Setup 1 then Setup 2 of one urgent job
+            let shift = 0;
+            const counted = new Set();
+            for (let moved = true; moved; ) {
+              moved = false;
+              ug.forEach((u) => {
+                if (!counted.has(u) && u.start <= p.start + shift) {
+                  counted.add(u);
+                  shift += u.end - u.start;
+                  moved = true;
+                }
+              });
+            }
             const s0 = p.start + shift;
             let remaining = p.end - p.start;
             let cur = s0;
@@ -1046,6 +1068,8 @@ const ProductionScheduling = () => {
     setSelectedId(null);
     setFinishAt('');
     setFinishDown('');
+    setFinishDownFrom('');
+    setFinishDownTo('');
     setFinishReason('');
     setShiftOpen(false);
     setActualInput('');
@@ -1081,7 +1105,9 @@ const ProductionScheduling = () => {
       if (after) await after();
       // when an urgent job is finished, the jobs it put on hold start again
       const done = inHouse.find((x) => x.id === id);
-      if (done && done.isUrgent && body.status === 'DONE') {
+      // (but only when no other setup of an urgent job is still waiting on that machine: Setup 2 must run first)
+      const urgentLeft = done && inHouse.some((x) => x.id !== id && x.isUrgent && x.machineId === done.machineId && x.status !== 'DONE');
+      if (done && done.isUrgent && body.status === 'DONE' && !urgentLeft) {
         for (const h of inHouse.filter((x) => x.machineId === done.machineId && x.status === 'HOLD')) {
           await api(`/jobs/${h.id}`, { method: 'PUT', body: { status: 'RUNNING' } });
         }
@@ -1285,10 +1311,18 @@ const ProductionScheduling = () => {
     const plannedQty = r.planned > 0 ? Math.round(r.qty * Math.min(mins / r.planned, 1)) : 0;
     // Downtime typed here (machine stopped, not already on the downtime board) is taken off the worked time,
     // so the job's remaining time — and its completion — moves later by the same amount
-    const downtimeN = Math.max(Math.round(Number(sf.downtime) || 0), 0);
+    // It can also be entered as "from → to": the minutes are then the length between the two times
+    const dtRange = !!(sf.dtFrom || sf.dtTo);
+    // shown by default: the shift's start and end (only what is changed counts as downtime)
+    const typedDt = Math.max(Math.round(Number(sf.downtime) || 0), 0);
+    const dtFromAbs = sf.dtFrom ? absOf(baseDate, sf.dtFrom.replace('T', ' ')) : sAbs;
+    const dtToAbs = sf.dtTo ? absOf(baseDate, sf.dtTo.replace('T', ' ')) : !dtRange && typedDt > 0 ? dtFromAbs + typedDt : eAbs;
+    const downtimeN = dtRange ? Math.max(Math.round(dtToAbs - dtFromAbs), 0) : Math.max(Math.round(Number(sf.downtime) || 0), 0);
     const workMins = Math.max(mins - downtimeN, 0);
     return {
-      startDt, endDt, sAbs, eAbs, mins, workMins, downtimeN,
+      startDt, endDt, sAbs, eAbs, mins, workMins, downtimeN, dtRange,
+      dtFromDt: toInputDt(dtFromAbs), dtToDt: toInputDt(dtToAbs),
+      dtOpen: !!sf.dtOpen || dtRange || Number(sf.downtime) > 0,
       operatorId: sf.op !== undefined ? sf.op : String(viewOperatorOf(r) ?? ''),
       plannedQty: sf.plannedQty ?? trimNum(plannedQty),
       actualQty: sf.actualQty ?? trimNum(plannedQty),
@@ -1323,7 +1357,13 @@ const ProductionScheduling = () => {
   };
   // Finish a job at a given end date-time ('YYYY-MM-DDTHH:MM'); returns true when saved
   // "Job finished?" end time: the expected end, moved later by the downtime entered (10 min of work + 10 min downtime = 20 min)
-  const finishDownN = Math.max(Math.round(Number(finishDown) || 0), 0);
+  // Downtime can be entered as minutes, or as "from → to" (then the minutes are the length between them)
+  const finishRange = finishDownFrom || finishDownTo;
+  // shown by default: the job's planned start and end (only what is changed counts as downtime)
+  const finishTypedN = Math.max(Math.round(Number(finishDown) || 0), 0);
+  const finishFromAbs = finishDownFrom ? absOf(baseDate, finishDownFrom.replace('T', ' ')) : sel && sel.a ? sel.a.start : 0;
+  const finishToAbs = finishDownTo ? absOf(baseDate, finishDownTo.replace('T', ' ')) : !finishRange && finishTypedN > 0 ? finishFromAbs + finishTypedN : sel && sel.a ? sel.a.end : 0;
+  const finishDownN = finishRange ? Math.max(Math.round(finishToAbs - finishFromAbs), 0) : Math.max(Math.round(Number(finishDown) || 0), 0);
   const finishEndDt = (r) =>
     finishAt || toInputDt(finishDownN > 0 ? place(r.a.end, finishDownN, machineIntervals(shifts, downtimes, r.machineId, 'actual', baseDate)).end : r.a.end);
   const completeAt = (r, dt) => {
@@ -1349,11 +1389,13 @@ const ProductionScheduling = () => {
       finishDownN > 0 ? { downtimeMin: finishDownN, downtimeReason: finishReason } : {},
       // the downtime also becomes a breakdown block on the machine (grey hatched on the timeline, counted in Downtime)
       finishDownN > 0
-        ? () => api('/downtime', { method: 'POST', body: { machineId: r.machineId, startAt: absToDt(endAbs - finishDownN), endAt: absToDt(endAbs), reason: finishReason || '', planned: false } })
+        ? () => api('/downtime', { method: 'POST', body: { machineId: r.machineId, startAt: finishRange ? absToDt(finishFromAbs) : absToDt(endAbs - finishDownN), endAt: finishRange ? absToDt(finishFromAbs + finishDownN) : absToDt(endAbs), reason: finishReason || '', planned: false } })
         : null
     );
     setFinishAt('');
     setFinishDown('');
+    setFinishDownFrom('');
+    setFinishDownTo('');
     setFinishReason('');
     return true;
   };
@@ -1398,7 +1440,8 @@ const ProductionScheduling = () => {
   // One fixed grid for the axis and every row, so the time scale always lines up with the bars
   const GANTT_COLS = { gridTemplateColumns: '220px minmax(0, 1fr)' };
 
-  const trackBackground = (machineId) => (
+  // lane 'plan': breakdowns are not drawn (they happen in real time: only the Actual lane shows them); scheduled downtime stays in both
+  const trackBackground = (machineId, lane = 'actual') => (
     <>
       {ticks.map((t) => <div key={`g${t}`} className="absolute top-0 bottom-0 border-l border-slate-100" style={{ left: `${pct(dayIdx * DAY + t)}%` }} />)}
       {nowAbs > winS && nowAbs < winE && <div className="absolute top-0 bottom-0 border-l-2 border-dashed border-red-500 z-10 pointer-events-none" style={{ left: `${pct(nowAbs)}%` }} />}
@@ -1411,7 +1454,7 @@ const ProductionScheduling = () => {
         return <div key={`b${s.id}`} className="absolute top-0 bottom-0" style={{ left: `${l}%`, width: `${r - l}%`, backgroundImage: 'repeating-linear-gradient(45deg,#e2e8f0 0 4px,transparent 4px 8px)' }} title={`${s.name} break ${s.breakStart}–${s.breakEnd}`} />;
       })}
       {downtimes
-        .filter((d) => d.machineId === machineId)
+        .filter((d) => d.machineId === machineId && (lane === 'actual' || d.planned))
         .map((d) => {
           const ds = absOf(baseDate, d.startAt);
           const de = absOf(baseDate, d.endAt);
@@ -1423,8 +1466,8 @@ const ProductionScheduling = () => {
             <div
               key={d.id}
               onClick={() => removeDowntime(d)}
-              className="group absolute top-0 bottom-0 z-[5] border-x cursor-pointer flex items-start justify-between gap-1 px-1 pt-0.5 overflow-hidden hover:brightness-95"
-              style={{ left: `${l}%`, width: `${r - l}%`, borderColor: colour[1], backgroundImage: `repeating-linear-gradient(135deg,${colour[0]} 0 4px,transparent 4px 8px)` }}
+              className={`group absolute z-[5] border-x cursor-pointer flex items-start justify-between gap-1 px-1 pt-0.5 overflow-hidden hover:brightness-95 ${d.planned ? 'top-0 bottom-0' : ''}`}
+              style={{ ...(d.planned ? {} : { top: 7, height: 26, borderTop: `1px solid ${colour[1]}`, borderBottom: `1px solid ${colour[1]}` }), left: `${l}%`, width: `${r - l}%`, borderColor: colour[1], backgroundColor: d.planned ? undefined : '#e2e8f0', backgroundImage: `repeating-linear-gradient(135deg,${colour[0]} 0 4px,transparent 4px 8px)` }}
               title={`${d.planned ? 'Scheduled downtime' : 'Breakdown'} ${d.startAt.slice(11)}–${d.endAt.slice(11)}: ${d.reason} — click to remove`}
             >
               {r - l > 8 && <span className="text-[9px] font-medium text-slate-700 bg-white/80 rounded px-1 truncate">{d.reason} {d.startAt.slice(11)}–{d.endAt.slice(11)}</span>}
@@ -1470,7 +1513,36 @@ const ProductionScheduling = () => {
     }
     return Math.max(n, 0);
   };
-  const excuseFor = (r) => (r.a ? rows.filter((j) => j.machineId === r.machineId && j.a && j.a.start <= r.a.start).reduce((s, j) => s + lostOf(j), 0) : 0);
+  const excuseFor = (r) => {
+    if (!r.a) return 0;
+    const chain = rows.filter((j) => j.machineId === r.machineId && j.a && j.a.start <= r.a.start);
+    const from = Math.min(...chain.map((j) => j.a.start));
+    // breakdowns (not scheduled downtime, which the plan already allows for) inside this stretch also explain a later end
+    const brk = downtimes
+      .filter((d) => d.machineId === r.machineId && !d.planned)
+      .reduce((s, d) => s + Math.max(Math.min(absOf(baseDate, d.endAt), r.a.end) - Math.max(absOf(baseDate, d.startAt), from), 0), 0);
+    return chain.reduce((s, j) => s + lostOf(j), 0) + brk;
+  };
+  // Plain-words reasons why a job runs later than planned: downtime on it, downtime of a job before it, breakdowns
+  const delayReasons = (r) => {
+    if (!r.a) return [];
+    const out = [];
+    const whyOf = (j) => [...new Set(shiftLogs.filter((l) => l.jobId === j.id && l.downtimeMin > 0 && l.downtimeReason).map((l) => l.downtimeReason))].join(', ');
+    const chain = rows.filter((j) => j.machineId === r.machineId && j.a && j.a.start <= r.a.start);
+    chain.forEach((j) => {
+      const lost = lostOf(j);
+      if (lost > 0) {
+        const why = whyOf(j) || 'reason not recorded';
+        out.push(j.id === r.id ? `Downtime ${lost}m (${why}) — so it finishes ${lost}m later.` : `${j.operation} had downtime ${lost}m (${why}) — so this job starts ${lost}m later.`);
+      }
+      downtimes
+        .filter((d) => d.machineId === r.machineId && !d.planned && absOf(baseDate, d.endAt) > j.a.start && absOf(baseDate, d.startAt) < j.a.end)
+        .forEach((d) => out.push(`${j.id === r.id ? 'Breakdown' : `Breakdown during ${j.operation}`} ${d.startAt.slice(11)}–${d.endAt.slice(11)}${d.reason ? ` (${d.reason})` : ''}.`));
+    });
+    const uniq = [...new Set(out)];
+    if (!uniq.length && r.delay > 0) uniq.push(`Runs ${fmtDur(r.delay)} behind its plan: the jobs before it on this machine finished later than planned.`);
+    return uniq;
+  };
 
   // A finished job whose worked minutes are shorter than its start→end time lost the difference to downtime
   // (entered in "Job finished?"): show those minutes at the end of its bar as the grey hatched downtime block.
@@ -1481,6 +1553,7 @@ const ProductionScheduling = () => {
     if (lost < 1) return null;
     const gs = r.a.end - lost;
     if (r.a.end <= winS || gs >= winE) return null;
+    const why = [...new Set(shiftLogs.filter((l) => l.jobId === r.id && l.downtimeMin > 0 && l.downtimeReason).map((l) => l.downtimeReason))].join(', ');
     const l = pct(gs);
     const w = pct(r.a.end) - l;
     if (w <= 0.15) return null;
@@ -1489,9 +1562,9 @@ const ProductionScheduling = () => {
         key={`dt-${r.id}`}
         className="absolute z-[5] rounded-sm border border-slate-400 text-[9px] font-medium text-slate-700 flex items-center justify-center overflow-hidden whitespace-nowrap"
         style={{ left: `${l}%`, width: `${w}%`, top: 7, height: 26, backgroundImage: 'repeating-linear-gradient(135deg,#cbd5e1 0 4px,transparent 4px 8px)' }}
-        title={`Downtime ${lost}m — ${hm12(gs)}–${hm12(r.a.end)} (the job's worked time is ${fmtDur(r.a.dur)})`}
+        title={`Downtime ${lost}m${why ? ` — ${why}` : ''} • ${hm12(gs)}–${hm12(r.a.end)}\nWhy extended: the machine stood still ${lost}m, so the job's end moved ${lost}m later (worked time ${fmtDur(r.a.dur)}).`}
       >
-        {w > 4 ? <span className="bg-white/80 rounded px-1">downtime {lost}m</span> : ''}
+        {w > 4 ? <span className="bg-white/80 rounded px-1">downtime {lost}m{why && w > 14 ? ` · ${why}` : ''}</span> : ''}
       </div>
     );
   };
@@ -1515,7 +1588,18 @@ const ProductionScheduling = () => {
       .flatMap(({ sg, i }) => {
         // a running job is in process: solid up to NOW (worked so far), dashed after NOW (still to do)
         const splitAt = mode === 'actual' && r.status === 'RUNNING' && sg.s < nowAbs && nowAbs < sg.e ? nowAbs : null;
-        const pieces = splitAt ? [{ s: sg.s, e: splitAt }, { s: splitAt, e: sg.e }] : [{ s: sg.s, e: sg.e }];
+        const basePieces = splitAt ? [{ s: sg.s, e: splitAt }, { s: splitAt, e: sg.e }] : [{ s: sg.s, e: sg.e }];
+        // the bar stops where a breakdown is drawn and goes on after it, so the grey breakdown block never hides the bar's text
+        const cuts = mode === 'actual'
+          ? downtimes.filter((d) => d.machineId === r.machineId && !d.planned).map((d) => [absOf(baseDate, d.startAt), absOf(baseDate, d.endAt)]).sort((x, y) => x[0] - y[0])
+          : [];
+        const pieces = basePieces.flatMap((bp) => {
+          let rest = [bp];
+          cuts.forEach(([cs, ce]) => {
+            rest = rest.flatMap((q) => (ce <= q.s || cs >= q.e ? [q] : [{ s: q.s, e: Math.max(cs, q.s) }, { s: Math.min(ce, q.e), e: q.e }].filter((z) => z.e > z.s)));
+          });
+          return rest;
+        });
         return pieces.map((pc, pi) => {
         const l = pct(pc.s);
         const w = pct(pc.e) - l;
@@ -2072,7 +2156,7 @@ const ProductionScheduling = () => {
                       </div>
                       <div className="min-w-0 border-l border-slate-200">
                         <div className="relative h-10">
-                          {trackBackground(m.id)}
+                          {trackBackground(m.id, 'plan')}
                           {mine.map((r) => <div key={r.id}>{barsFor(r, 'plan')}</div>)}
                         </div>
                         <div className="relative h-10">
@@ -2522,6 +2606,15 @@ const ProductionScheduling = () => {
                   <div className="bg-slate-50 rounded-md p-2"><div className="text-[10px] text-slate-500">Planned</div><b>{stamp(sel.p.start)} → {stamp(sel.p.end)}</b><div className="text-slate-500">{sel.qty} × {sel.cycleMin}m{sel.setupMin > 0 ? ` + ${sel.setupMin}m` : ''} = {fmtDur(sel.planned)}</div></div>
                   <div className="bg-slate-50 rounded-md p-2"><div className="text-[10px] text-slate-500">{sel.status === 'PENDING' ? 'Expected' : 'Actual'}</div><b>{stamp(sel.a.start)} → {stamp(sel.a.end)}</b><div className={sel.delay > 0 ? 'text-rose-600' : 'text-emerald-600'}>{sel.delay > 0 ? `+${fmtDur(sel.delay)} late` : 'On time'}</div></div>
                 </div>
+                {(() => {
+                  const why = delayReasons(sel);
+                  return why.length ? (
+                    <div className="bg-amber-50 border border-amber-200 rounded-md p-2 text-amber-800 space-y-0.5">
+                      <div className="font-medium">Why is it later than planned?</div>
+                      {why.map((t, i) => <div key={i}>• {t}</div>)}
+                    </div>
+                  ) : null;
+                })()}
                 <div className="flex gap-1">
                   {['PENDING', 'RUNNING', 'DONE'].map((s) => (
                     <button key={s} onClick={() => patchJob(sel.id, s === 'DONE' ? { status: s, ...doneFields(sel) } : { status: s, ...(sel.status === 'DONE' ? { actualStart: null, actualEnd: null, actualOperatorId: null } : {}) })} className={`flex-1 h-8 rounded-md border text-[11px] ${sel.status === s ? STATUS_STYLE[s] + ' font-medium' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}>{STATUS_LABEL[s]}</button>
@@ -2580,19 +2673,35 @@ const ProductionScheduling = () => {
                                 <div className={lab}>Shift start time<div className="mt-1"><DateTime12 value={f.startDt} onChange={(v) => setF({ start: v })} /></div></div>
                                 <div className={lab}>Shift end time<div className="mt-1"><DateTime12 value={f.endDt} onChange={(v) => setF({ end: v })} /></div></div>
                               </div>
-                              <div className="grid grid-cols-2 gap-2">
-                                <label className={`${lab} block`}>Downtime (minutes)
-                                  <input type="number" min="0" className={`${inputCls} block w-full mt-1`} placeholder="0" value={f.downtime} onChange={(e) => setF({ downtime: e.target.value })} />
-                                </label>
-                                <label className={`${lab} block`}>Downtime reason
-                                  <SearchSelect
-                                    value={f.reason}
-                                    onChange={(v) => setF({ reason: v })}
-                                    placeholder="Select reason…"
-                                    options={[{ value: '', label: 'No reason' }, ...downtimeReasons.map((x) => ({ value: x, label: x }))]}
-                                  />
-                                </label>
-                              </div>
+                              {!f.dtOpen ? (
+                                <button type="button" className="h-8 px-3 text-xs rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 flex items-center gap-1" onClick={() => setF({ dtOpen: true })}>
+                                  <Plus size={12} /> Add downtime
+                                </button>
+                              ) : (
+                                <div className="border border-amber-200 bg-amber-50/50 rounded-md p-2 space-y-2">
+                                  <div className="flex items-center justify-between">
+                                    <div className="text-[11px] font-medium text-amber-800">Downtime in this shift</div>
+                                    <button type="button" className="text-slate-400 hover:text-slate-700" title="Remove downtime" onClick={() => setF({ dtOpen: false, downtime: '', dtFrom: '', dtTo: '', reason: '' })}><X size={12} /></button>
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <div className={lab}>Downtime from<div className="mt-1"><DateTime12 live value={f.dtFromDt} onChange={(v) => setF({ dtFrom: v })} /></div></div>
+                                    <div className={lab}>Downtime to<div className="mt-1"><DateTime12 live value={f.dtToDt} onChange={(v) => setF({ dtTo: v })} /></div></div>
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <label className={`${lab} block`}>Downtime (minutes)
+                                      <input type="number" min="0" className={`${inputCls} block w-full mt-1`} placeholder="0" value={f.dtRange ? String(f.downtimeN) : f.downtime} onChange={(e) => setF({ downtime: e.target.value, dtFrom: '', dtTo: '' })} />
+                                    </label>
+                                    <label className={`${lab} block`}>Downtime reason
+                                      <SearchSelect
+                                        value={f.reason}
+                                        onChange={(v) => setF({ reason: v })}
+                                        placeholder="Select reason…"
+                                        options={[{ value: '', label: 'No reason' }, ...downtimeReasons.map((x) => ({ value: x, label: x }))]}
+                                      />
+                                    </label>
+                                  </div>
+                                </div>
+                              )}
                               <label className={`${lab} block`}>Remarks
                                 <textarea className={`${inputCls} block w-full mt-1 h-14 py-1.5`} placeholder="Notes for the next shift (optional)" value={f.remarks} onChange={(e) => setF({ remarks: e.target.value })} />
                               </label>
@@ -2623,8 +2732,16 @@ const ProductionScheduling = () => {
                     <button className={btnPrimary} onClick={() => { if (completeAt(sel, finishEndDt(sel))) closeJob(); }}><Check size={13} /> Mark done</button>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
+                    <label className="text-[11px] text-slate-500">Downtime from
+                      <div className="mt-1"><DateTime12 live value={toInputDt(finishFromAbs)} onChange={(v) => { setFinishDownFrom(v); setFinishAt(''); }} /></div>
+                    </label>
+                    <label className="text-[11px] text-slate-500">Downtime to
+                      <div className="mt-1"><DateTime12 live value={toInputDt(finishToAbs)} onChange={(v) => { setFinishDownTo(v); setFinishAt(''); }} /></div>
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
                     <label className="text-[11px] text-slate-500">Downtime (minutes)
-                      <input type="number" min="0" className={`${inputCls} block w-full mt-1`} placeholder="0" value={finishDown} onChange={(e) => { setFinishDown(e.target.value); setFinishAt(''); }} />
+                      <input type="number" min="0" className={`${inputCls} block w-full mt-1`} placeholder="0" value={finishRange ? String(finishDownN) : finishDown} onChange={(e) => { setFinishDown(e.target.value); setFinishDownFrom(''); setFinishDownTo(''); setFinishAt(''); }} />
                     </label>
                     <label className="text-[11px] text-slate-500">Downtime reason
                       <SearchSelect value={finishReason} onChange={setFinishReason} placeholder="Select reason…" options={[{ value: '', label: 'No reason' }, ...downtimeReasons.map((x) => ({ value: x, label: x }))]} />
