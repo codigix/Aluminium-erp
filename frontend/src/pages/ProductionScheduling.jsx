@@ -1320,7 +1320,9 @@ const ProductionScheduling = () => {
     const downtimeN = dtRange ? Math.max(Math.round(dtToAbs - dtFromAbs), 0) : Math.max(Math.round(Number(sf.downtime) || 0), 0);
     const workMins = Math.max(mins - downtimeN, 0);
     return {
-      startDt, endDt, sAbs, eAbs, mins, workMins, downtimeN, dtRange,
+      startDt, endDt, sAbs, eAbs, mins, workMins, downtimeN, dtRange, dtFromAbs,
+      // the downtime must happen inside the shift that is being recorded
+      dtOutside: dtRange && downtimeN > 0 && (dtFromAbs < sAbs || dtFromAbs + downtimeN > eAbs),
       dtFromDt: toInputDt(dtFromAbs), dtToDt: toInputDt(dtToAbs),
       dtOpen: !!sf.dtOpen || dtRange || Number(sf.downtime) > 0,
       operatorId: sf.op !== undefined ? sf.op : String(viewOperatorOf(r) ?? ''),
@@ -1338,7 +1340,12 @@ const ProductionScheduling = () => {
     if (!f) return;
     if (f.eAbs <= f.sAbs || f.mins <= 0) { say('error', 'Shift end must be after its start and include working time'); return; }
     if (f.workMins <= 0) { say('error', 'Downtime cannot be as long as the whole shift time'); return; }
+    if (f.dtOutside) { say('error', `Downtime must be inside the shift (${stamp(f.sAbs)} → ${stamp(f.eAbs)})`); return; }
     run(async () => {
+      // downtime entered with its own from–to is also put on the machine at that time (grey block on the timeline)
+      if (f.dtRange && f.downtimeN > 0) {
+        await api('/downtime', { method: 'POST', body: { machineId: r.machineId, startAt: absToDt(f.dtFromAbs), endAt: absToDt(f.dtFromAbs + f.downtimeN), reason: f.reason || '', planned: false } });
+      }
       await api(`/jobs/${r.id}/shift-log`, {
         method: 'POST',
         body: {
@@ -1551,6 +1558,8 @@ const ProductionScheduling = () => {
     const wall = Math.round(workMinBetween(r.a.start, r.a.end, machineIntervals(shifts, downtimes, r.machineId, 'actual', baseDate)));
     const lost = wall - Math.round(r.a.dur);
     if (lost < 1) return null;
+    // the downtime was entered with its own start–end: it is drawn at that time (breakdown block), not at the end of the bar
+    if (downtimes.some((d) => d.machineId === r.machineId && !d.planned && Math.round(absOf(baseDate, d.endAt) - absOf(baseDate, d.startAt)) === lost)) return null;
     const gs = r.a.end - lost;
     if (r.a.end <= winS || gs >= winE) return null;
     const why = [...new Set(shiftLogs.filter((l) => l.jobId === r.id && l.downtimeMin > 0 && l.downtimeReason).map((l) => l.downtimeReason))].join(', ');
@@ -2635,6 +2644,16 @@ const ProductionScheduling = () => {
                     <button className="h-8 px-3 text-xs rounded-md bg-rose-600 text-white hover:bg-rose-700 flex items-center justify-center gap-1 flex-[2]" onClick={() => holdAndAddUrgent(sel)}>
                       ⚡ {sel.status === 'HOLD' ? 'Add urgent job' : 'Hold & add urgent job'}
                     </button>
+                    {shiftPart(sel) && (
+                      <button
+                        type="button"
+                        className="h-8 px-3 text-xs rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 flex items-center justify-center gap-1 flex-1"
+                        title="Add downtime for this shift (from – to)"
+                        onClick={() => { setShiftOpen(true); setF({ dtOpen: true, dtModal: true }); }}
+                      >
+                        <Plus size={12} /> Add downtime
+                      </button>
+                    )}
                   </div>
                 )}
                 {sel.status !== 'DONE' && (() => {
@@ -2673,33 +2692,13 @@ const ProductionScheduling = () => {
                                 <div className={lab}>Shift start time<div className="mt-1"><DateTime12 value={f.startDt} onChange={(v) => setF({ start: v })} /></div></div>
                                 <div className={lab}>Shift end time<div className="mt-1"><DateTime12 value={f.endDt} onChange={(v) => setF({ end: v })} /></div></div>
                               </div>
-                              {!f.dtOpen ? (
-                                <button type="button" className="h-8 px-3 text-xs rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 flex items-center gap-1" onClick={() => setF({ dtOpen: true })}>
-                                  <Plus size={12} /> Add downtime
-                                </button>
-                              ) : (
-                                <div className="border border-amber-200 bg-amber-50/50 rounded-md p-2 space-y-2">
-                                  <div className="flex items-center justify-between">
-                                    <div className="text-[11px] font-medium text-amber-800">Downtime in this shift</div>
-                                    <button type="button" className="text-slate-400 hover:text-slate-700" title="Remove downtime" onClick={() => setF({ dtOpen: false, downtime: '', dtFrom: '', dtTo: '', reason: '' })}><X size={12} /></button>
-                                  </div>
-                                  <div className="grid grid-cols-2 gap-2">
-                                    <div className={lab}>Downtime from<div className="mt-1"><DateTime12 live value={f.dtFromDt} onChange={(v) => setF({ dtFrom: v })} /></div></div>
-                                    <div className={lab}>Downtime to<div className="mt-1"><DateTime12 live value={f.dtToDt} onChange={(v) => setF({ dtTo: v })} /></div></div>
-                                  </div>
-                                  <div className="grid grid-cols-2 gap-2">
-                                    <label className={`${lab} block`}>Downtime (minutes)
-                                      <input type="number" min="0" className={`${inputCls} block w-full mt-1`} placeholder="0" value={f.dtRange ? String(f.downtimeN) : f.downtime} onChange={(e) => setF({ downtime: e.target.value, dtFrom: '', dtTo: '' })} />
-                                    </label>
-                                    <label className={`${lab} block`}>Downtime reason
-                                      <SearchSelect
-                                        value={f.reason}
-                                        onChange={(v) => setF({ reason: v })}
-                                        placeholder="Select reason…"
-                                        options={[{ value: '', label: 'No reason' }, ...downtimeReasons.map((x) => ({ value: x, label: x }))]}
-                                      />
-                                    </label>
-                                  </div>
+                              {f.downtimeN > 0 && (
+                                <div className="flex items-center justify-between gap-2 border border-amber-200 bg-amber-50/60 rounded-md px-2 py-1.5 text-[11px] text-amber-800">
+                                  <span>Downtime <b>{f.downtimeN}m</b>{f.dtRange ? ` • ${stamp(f.dtFromAbs)} → ${stamp(f.dtFromAbs + f.downtimeN)}` : ''}{f.reason ? ` • ${f.reason}` : ''}</span>
+                                  <span className="flex gap-2 shrink-0">
+                                    <button type="button" className="underline" onClick={() => setF({ dtModal: true })}>Edit</button>
+                                    <button type="button" className="underline text-rose-600" onClick={() => setF({ dtOpen: false, downtime: '', dtFrom: '', dtTo: '', reason: '' })}>Remove</button>
+                                  </span>
                                 </div>
                               )}
                               <label className={`${lab} block`}>Remarks
@@ -2832,6 +2831,61 @@ const ProductionScheduling = () => {
           </div>
         </div>
       )}
+      {/* Add downtime: its own small window (from – to, minutes calculated, reason); the values go into "Only this shift done?" */}
+      {sel && sf.dtModal && shiftPart(sel) && (() => {
+        const f = shiftForm(sel);
+        const lab = 'text-[11px] text-slate-500';
+        const closeDt = () => setF({ dtModal: false });
+        return (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/40 p-4" onClick={closeDt}>
+            <div className="w-full max-w-lg bg-white rounded-xl shadow-2xl border border-slate-200" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
+                <div>
+                  <div className="text-sm font-semibold text-slate-800">Add downtime</div>
+                  <div className="text-[11px] text-slate-500">{sel.part} · {sel.operation} · {machineName(sel.machineId)}</div>
+                </div>
+                <button className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100" onClick={closeDt} title="Close"><X size={18} /></button>
+              </div>
+              <div className="p-4 space-y-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className={lab}>Downtime from<div className="mt-1"><DateTime12 live value={f.dtFromDt} onChange={(v) => setF({ dtFrom: v })} /></div></div>
+                  <div className={lab}>Downtime to<div className="mt-1"><DateTime12 live value={f.dtToDt} onChange={(v) => setF({ dtTo: v })} /></div></div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className={`${lab} block`}>Downtime (minutes)
+                    <input type="number" min="0" className={`${inputCls} block w-full mt-1`} placeholder="0" value={f.dtRange ? String(f.downtimeN) : f.downtime} onChange={(e) => setF({ downtime: e.target.value, dtFrom: '', dtTo: '' })} />
+                  </label>
+                  <label className={`${lab} block`}>Downtime reason
+                    <SearchSelect
+                      value={f.reason}
+                      onChange={(v) => setF({ reason: v })}
+                      placeholder="Select reason…"
+                      options={[{ value: '', label: 'No reason' }, ...downtimeReasons.map((x) => ({ value: x, label: x }))]}
+                    />
+                  </label>
+                </div>
+                {f.downtimeN > 0 && <div className="text-[10px] text-amber-700">Machine stood still {f.downtimeN}m — the job finishes {f.downtimeN}m later and the downtime is not counted as worked time.</div>}
+                <div className="flex justify-between gap-2 pt-1">
+                  <button className={btnGhost} onClick={() => setF({ dtModal: false, dtOpen: false, downtime: '', dtFrom: '', dtTo: '', reason: '' })}>Cancel</button>
+                  <button
+                    className={btnPrimary}
+                    disabled={f.downtimeN <= 0}
+                    onClick={() => {
+                      // saved at once as a breakdown on this machine at that time: grey block on the timeline, the job moves later by it
+                      const from = f.dtFromAbs;
+                      const to = from + f.downtimeN;
+                      const n = f.downtimeN;
+                      const reason = f.reason || '';
+                      setF({ dtModal: false, dtOpen: false, downtime: '', dtFrom: '', dtTo: '', reason: '' });
+                      run(() => api('/downtime', { method: 'POST', body: { machineId: sel.machineId, startAt: absToDt(from), endAt: absToDt(to), reason, planned: false } }), `Downtime ${n}m added — the job finishes ${n}m later`);
+                    }}
+                  ><Check size={13} /> Add downtime</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {/* Edit planned job: the same form layout as Plan a job (work order and operation stay as planned) */}
       {editJob && (() => {
         const er = rows.find((x) => x.id === editJob.id);
