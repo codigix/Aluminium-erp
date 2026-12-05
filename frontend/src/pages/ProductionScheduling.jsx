@@ -3,9 +3,10 @@ import { createPortal } from 'react-dom';
 import {
   ChevronDown, ChevronUp, Search, Pencil,
   CalendarClock, ChevronLeft, ChevronRight, Clock, Gauge, AlertTriangle, CheckCircle2, Plus, Trash2,
-  ArrowUp, ArrowDown, Truck, Wrench, Users, BarChart3, Timer, Activity, Play, Check, X, RefreshCw, Sun, Moon, ClipboardList, Settings
+  ArrowUp, ArrowDown, Truck, Wrench, Users, BarChart3, Timer, Activity, Play, Check, X, RefreshCw, Sun, Moon, ClipboardList, Settings, Download
 } from 'lucide-react';
 import ProductionPerformance from './ProductionPerformance';
+import { openDailyReport } from './productionDailyReport';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000');
 
@@ -805,6 +806,76 @@ const ProductionScheduling = () => {
   const dayEff = dayTotals.actual ? Math.min((dayTotals.planned / dayTotals.actual) * 100, 999) : 100;
 
   const shownMachines = machineFilter === 'ALL' ? machines : machines.filter((m) => String(m.id) === String(machineFilter));
+
+  // Daily Production Report (read-only): formats what the page already shows for the selected day; changes nothing.
+  const downloadDailyReport = () => {
+    try {
+      const ds = dayIdx * DAY;
+      const de = ds + DAY;
+      const ids = new Set(shownMachines.map((m) => m.id));
+      const dayJobs = rows
+        .filter((r) => r.p && r.a && ids.has(r.machineId) && (overlap(r.p.segs, ds, de) > 0 || overlap(r.a.segs, ds, de) > 0))
+        .sort((x, y) => x.p.start - y.p.start);
+      const producedOf = (r) => (r.status === 'DONE' ? Number(r.qty) || 0 : shiftLogs.filter((l) => l.jobId === r.id).reduce((s, l) => s + (Number(l.actualQty) || 0), 0));
+      const downIn = (d) => Math.max(Math.min(absOf(baseDate, d.endAt), de) - Math.max(absOf(baseDate, d.startAt), ds), 0);
+      const machinesData = shownMachines
+        .map((m) => {
+          const mj = dayJobs.filter((r) => r.machineId === m.id);
+          return {
+            id: m.id,
+            name: m.name,
+            jobs: mj.length,
+            done: mj.filter((r) => r.status === 'DONE').length,
+            running: mj.filter((r) => r.status === 'RUNNING').length,
+            held: mj.filter((r) => r.status === 'HOLD').length,
+            planned: mj.reduce((s, r) => s + overlap(r.p.segs, ds, de), 0),
+            actual: mj.reduce((s, r) => s + overlap(r.a.segs, ds, de), 0),
+            down: downtimes.filter((d) => d.machineId === m.id).reduce((s, d) => s + downIn(d), 0),
+            produced: mj.reduce((s, r) => s + producedOf(r), 0)
+          };
+        })
+        .filter((m) => m.jobs > 0 || m.down > 0);
+      const jobsData = dayJobs.map((r) => {
+        const started = r.status === 'DONE' || ((r.status === 'RUNNING' || r.status === 'HOLD') && (r.a.segs[0]?.s ?? Infinity) <= nowAbs);
+        return {
+          partCode: r.partCode || r.part,
+          woNumber: r.woNumber,
+          operation: r.operation,
+          machine: machineName(r.machineId),
+          operator: opName(operatorOf(r)),
+          planStart: hm12(r.p.start),
+          planEnd: hm12(r.p.end),
+          actStart: started ? hm12(r.a.segs[0]?.s ?? r.a.start) : null,
+          actEnd: r.status === 'DONE' ? hm12(r.a.end) : null,
+          produced: r.status === 'PENDING' ? null : producedOf(r),
+          accepted: null, // accepted / rework come from quality entries, which are not recorded on this page
+          rework: null,
+          status: r.status,
+          late: r.delay > 0
+        };
+      });
+      const downData = downtimes
+        .filter((d) => ids.has(d.machineId) && downIn(d) > 0)
+        .map((d) => ({
+          machine: machineName(d.machineId),
+          from: hm12(Math.max(absOf(baseDate, d.startAt), ds)),
+          to: hm12(Math.min(absOf(baseDate, d.endAt), de)),
+          minutes: downIn(d),
+          reason: d.planned ? `Scheduled${d.reason ? ` – ${d.reason}` : ''}` : d.reason
+        }));
+      const day = addDays(baseDate, dayIdx).toLocaleDateString('en-GB').replace(/\//g, '-');
+      openDailyReport({
+        dateLabel: `${day}${dayIdx === 0 ? ' (Today)' : ''}`,
+        machineLabel: machineFilter === 'ALL' ? 'All Machines' : shownMachines[0]?.name || '',
+        generatedLabel: `${new Date().toLocaleDateString('en-GB').replace(/\//g, '-')} ${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`,
+        machines: machinesData,
+        jobs: jobsData,
+        downtimes: downData
+      });
+    } catch (e) {
+      say('error', e.message);
+    }
+  };
   // Who works this machine in the selected shift: the operators of its jobs, plus the shift's default operator
   const operatorsLabel = (machineId) => {
     const fromJobs = dayRows.filter((r) => r.machineId === machineId).map((r) => opName(viewOperatorOf(r)));
@@ -2019,6 +2090,7 @@ const ProductionScheduling = () => {
         </div>
         <div className="flex flex-nowrap items-center gap-1.5 py-1">
           <button className="h-7 px-2 text-[11px] rounded-md border border-slate-200 bg-white hover:bg-slate-50" onClick={() => setDayIdx(0)}>Today</button>
+          <button className="h-7 px-2 flex items-center gap-1 text-[11px] rounded-md border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 whitespace-nowrap" onClick={downloadDailyReport} title="Download the Daily Production Report for the selected day (choose Save as PDF)"><Download size={12} /> Report</button>
           <div className="h-7 flex items-center bg-white border border-slate-200 rounded-md">
             <button className="px-1 h-full hover:bg-slate-50 disabled:opacity-30" disabled={dayIdx <= MIN_DAY_IDX} onClick={() => setDayIdx((d) => Math.max(d - 1, MIN_DAY_IDX))}><ChevronLeft size={13} /></button>
             <span className="px-1 text-[11px] font-medium text-slate-700 whitespace-nowrap">{dateLabel(baseDate, dayIdx, false)}</span>
