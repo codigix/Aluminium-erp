@@ -40,6 +40,17 @@ const shapeAwareBalanceSql = (alias, nameCol, shapeExpr, codeFilter = '') => `CO
 // production_plan_op_overrides: op_ref = 'BOM:<id>' / 'PPO:<id>' edits that operation for this plan only;
 // op_ref NULL = an operation added to this plan. The BOM itself is never changed.
 const OP_OVERRIDE_FIELDS = ['operation_name', 'workstation', 'process_type', 'cycle_time_min', 'setup_time_min', 'hourly_rate'];
+// Planned start / end of a plan operation (Configure Work Order). Stored as DATETIME, sent to the page as
+// 'YYYY-MM-DDTHH:MM'; null when not set. They are shown on the plan only — no other workflow reads them.
+const toPlanDt = (v) => {
+  if (!v) return null;
+  const m = String(v).match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/);
+  return m ? `${m[1]}T${m[2]}:${m[3]}` : null;
+};
+const fromPlanDt = (v) => {
+  const t = toPlanDt(v);
+  return t ? `${t.replace('T', ' ')}:00` : null;
+};
 
 const applyPlanOperationOverrides = async (planId, operations, context = {}) => {
   let rows = [];
@@ -57,6 +68,10 @@ const applyPlanOperationOverrides = async (planId, operations, context = {}) => 
     const out = { ...op, plan_override_id: ov.id, plan_edited: true };
     OP_OVERRIDE_FIELDS.forEach(f => { if (ov[f] !== null && ov[f] !== undefined) out[f] = ov[f]; });
     if (ov.process_type) out.operation_type = ov.process_type;
+    out.start_at = toPlanDt(ov.start_at);
+    out.end_at = toPlanDt(ov.end_at);
+    out.planned_qty = ov.planned_qty !== null && ov.planned_qty !== undefined ? parseFloat(ov.planned_qty) : null;
+    out.lot_no = ov.lot_no ? Number(ov.lot_no) : null;
     return out;
   });
   rows.filter(r => !r.op_ref).forEach(r => {
@@ -74,6 +89,11 @@ const applyPlanOperationOverrides = async (planId, operations, context = {}) => 
       cycle_time_min: parseFloat(r.cycle_time_min) || 0,
       setup_time_min: parseFloat(r.setup_time_min) || 0,
       hourly_rate: parseFloat(r.hourly_rate) || 0,
+      start_at: toPlanDt(r.start_at),
+      end_at: toPlanDt(r.end_at),
+      planned_qty: r.planned_qty !== null && r.planned_qty !== undefined ? parseFloat(r.planned_qty) : null,
+      // plan (lot) of this operation in Configure Work Order: Plan 1, Plan 2 … (null = saved before plans existed)
+      lot_no: r.lot_no ? Number(r.lot_no) : null,
       base_time: 0,
       net_time: 0,
       source_item: r.source_item || context.sourceItem || 'Main Item',
@@ -95,14 +115,25 @@ const assertPlanHasNoWorkOrders = async (planId) => {
 
 // Save an edit (data.op_ref = 'BOM:..' / 'PPO:..') or add an operation (no op_ref) for this plan only
 const savePlanOperation = async (planId, data = {}) => {
-  await assertPlanHasNoWorkOrders(planId);
+  // after work orders exist, only a new additional plan (Plan 2, 3 … of an added operation) may still be added;
+  // editing existing operations stays locked
+  const isAdditionalPlanRow = data.additional_plan === true && !data.op_ref && parseInt(data.lot_no) > 1;
+  if (!isAdditionalPlanRow) await assertPlanHasNoWorkOrders(planId);
   const name = String(data.operation_name || '').trim();
   if (!name) { const e = new Error('Operation name is required'); e.statusCode = 400; throw e; }
   const num = (v) => (v === '' || v === null || v === undefined || !Number.isFinite(parseFloat(v)) ? 0 : Math.max(0, parseFloat(v)));
+  const startAt = fromPlanDt(data.start_at);
+  const endAt = fromPlanDt(data.end_at);
+  if (startAt && endAt && endAt <= startAt) { const e = new Error('End time must be after the start time'); e.statusCode = 400; throw e; }
   const values = [
     name, data.workstation || null, data.process_type || 'In-House',
-    num(data.cycle_time_min), num(data.setup_time_min), num(data.hourly_rate)
+    num(data.cycle_time_min), num(data.setup_time_min), num(data.hourly_rate),
+    startAt, endAt,
+    // planned qty of this setup (null = the plan qty)
+    Number.isFinite(parseFloat(data.planned_qty)) && parseFloat(data.planned_qty) > 0 ? parseFloat(data.planned_qty) : null
   ];
+  // plan (lot) number of the row in Configure Work Order; null keeps what is saved
+  const lotNo = parseInt(data.lot_no) > 0 ? parseInt(data.lot_no) : null;
   const opRef = data.op_ref && !String(data.op_ref).startsWith('ADD:') ? String(data.op_ref) : null;
   const addedId = data.op_ref && String(data.op_ref).startsWith('ADD:') ? parseInt(String(data.op_ref).slice(4)) : null;
   if (opRef || addedId) {
@@ -111,9 +142,10 @@ const savePlanOperation = async (planId, data = {}) => {
       : await pool.query('SELECT id FROM production_plan_op_overrides WHERE plan_id = ? AND id = ? AND op_ref IS NULL', [planId, addedId]);
     if (existing) {
       await pool.query(
-        `UPDATE production_plan_op_overrides SET operation_name = ?, workstation = ?, process_type = ?, cycle_time_min = ?, setup_time_min = ?, hourly_rate = ?
+        `UPDATE production_plan_op_overrides SET operation_name = ?, workstation = ?, process_type = ?, cycle_time_min = ?, setup_time_min = ?, hourly_rate = ?,
+         start_at = ?, end_at = ?, planned_qty = ?, lot_no = COALESCE(?, lot_no)
          ${addedId ? ', source_item = COALESCE(?, source_item)' : ''} WHERE id = ?`,
-        addedId ? [...values, data.source_item || null, existing.id] : [...values, existing.id]
+        addedId ? [...values, lotNo, data.source_item || null, existing.id] : [...values, lotNo, existing.id]
       );
       return { id: existing.id };
     }
@@ -121,9 +153,9 @@ const savePlanOperation = async (planId, data = {}) => {
   }
   const [[mx]] = await pool.query('SELECT COALESCE(MAX(sort_order), 0) m FROM production_plan_op_overrides WHERE plan_id = ?', [planId]);
   const [res] = await pool.query(
-    `INSERT INTO production_plan_op_overrides (plan_id, op_ref, operation_name, workstation, process_type, cycle_time_min, setup_time_min, hourly_rate, source_item, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [planId, opRef, ...values, opRef ? null : (data.source_item || null), Number(mx.m) + 1]
+    `INSERT INTO production_plan_op_overrides (plan_id, op_ref, operation_name, workstation, process_type, cycle_time_min, setup_time_min, hourly_rate, start_at, end_at, planned_qty, lot_no, source_item, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [planId, opRef, ...values, lotNo, opRef ? null : (data.source_item || null), Number(mx.m) + 1]
   );
   return { id: res.insertId };
 };
@@ -341,6 +373,8 @@ const getProductionPlanById = async (id) => {
 
     const partDesignQty = partItem ? (parseFloat(partItem.design_qty) || parseFloat(partItem.planned_qty) || 1) : 1;
     plan.configure_target_qty = partDesignQty;
+    // the qty the plan was actually saved with (shown on plan view / edit)
+    plan.saved_target_qty = plan.target_qty;
     // For work order configuration modal, use the Part's design quantity
     plan.target_qty = partDesignQty;
     plan.is_part_plan = true;
@@ -519,6 +553,14 @@ const getProductionPlanById = async (id) => {
     isPartPlan,
     itemGroup: isPartPlan ? 'Part' : 'Assembly',
     itemType: isPartPlan ? 'PART' : 'FG'
+  });
+
+  // item code -> name of the plan's items and parts (shown next to the code in Configure Work Order; display only)
+  plan.item_names = {};
+  allPlanItems.forEach((it) => {
+    const code = String(it.item_code || '').trim();
+    const name = it.description || it.item_description || it.item_name || '';
+    if (code && name && !plan.item_names[code]) plan.item_names[code] = name;
   });
 
   return plan;

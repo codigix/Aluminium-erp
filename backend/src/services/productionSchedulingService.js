@@ -340,6 +340,10 @@ const listWorkOrders = async (search = '') => {
 };
 
 const normCode = (v) => String(v || '').toUpperCase().trim();
+const planDt = (v) => {
+  const m = v ? String(v).match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/) : null;
+  return m ? `${m[1]}T${m[2]}:${m[3]}` : null;
+};
 
 const getWorkOrderSetups = async (workOrderId) => {
   const [wos] = await pool.query('SELECT id, plan_id, item_code, source_fg FROM work_orders WHERE id = ?', [workOrderId]);
@@ -361,14 +365,29 @@ const getWorkOrderSetups = async (workOrderId) => {
       : rows;
   };
   let planOps = [];
+  let overridesAll = [];
   if (wo.plan_id) {
     const [overrides] = await pool.query(
-      `SELECT operation_name, process_type, workstation, cycle_time_min, setup_time_min, source_item
+      `SELECT operation_name, process_type, workstation, cycle_time_min, setup_time_min, source_item, start_at, end_at
        FROM production_plan_op_overrides
        WHERE plan_id = ?
        ORDER BY sort_order ASC, id ASC`,
       [wo.plan_id]
     );
+    // the same rows with their plan (lot) number and planned qty, read separately so the query above stays as it was;
+    // older databases without these columns simply have no plans
+    try {
+      const [withLots] = await pool.query(
+        `SELECT operation_name, cycle_time_min, setup_time_min, source_item, start_at, end_at, planned_qty, lot_no, op_ref
+         FROM production_plan_op_overrides
+         WHERE plan_id = ?
+         ORDER BY sort_order ASC, id ASC`,
+        [wo.plan_id]
+      );
+      overridesAll = withLots.filter((o) => !o.op_ref);
+    } catch (e) {
+      if (e.code !== 'ER_BAD_FIELD_ERROR') throw e;
+    }
     const [rows] = await pool.query(
       `SELECT operation_name, process_type, workstation, cycle_time_min, setup_time_min, source_item
        FROM production_plan_operations
@@ -403,7 +422,9 @@ const getWorkOrderSetups = async (workOrderId) => {
       workstationId: jc.workstation_id || jc.op_workstation_id || null,
       workstationText: plan ? plan.workstation || '' : '',
       cycleMin: planCycle > 0 ? planCycle : stdMin,
-      setupMin: plan ? Number(plan.setup_time_min || 0) : 0
+      setupMin: plan ? Number(plan.setup_time_min || 0) : 0,
+      startAt: plan ? plan.start_at : null,
+      endAt: plan ? plan.end_at : null
     };
   });
 
@@ -431,7 +452,9 @@ const getWorkOrderSetups = async (workOrderId) => {
       workstationId: null,
       workstationText: o.workstation || '',
       cycleMin: Number(o.cycle_time_min || 0),
-      setupMin: Number(o.setup_time_min || 0)
+      setupMin: Number(o.setup_time_min || 0),
+      startAt: o.start_at || null,
+      endAt: o.end_at || null
     }));
   }
 
@@ -462,15 +485,89 @@ const getWorkOrderSetups = async (workOrderId) => {
      ORDER BY o.id, ow.workstation_id`
   );
   const masterWs = (name) => {
-    const n = String(name || '').trim().toLowerCase();
+    // "VMC · Setup 2" uses the machines of "VMC" in Operation Master
+    const n = String(name || '').replace(/\s*·\s*Setup\s+\d+\s*$/i, '').trim().toLowerCase();
     return [...new Set(masterRows.filter((r) => String(r.operation_name || '').trim().toLowerCase() === n).map((r) => Number(r.workstation_id)))];
   };
+
+  // Plans of an operation made in Configure Work Order (Plan 1, Plan 2 … each with its own qty, start and setups).
+  // A plan starts at a row with the plain operation name; its "· Setup N" rows follow. Rows saved before plans
+  // existed have no lot_no and get it from that order. Read only: shown so each plan can be scheduled on its own.
+  const SETUP_RE = /\s*·\s*Setup\s+\d+\s*$/i;
+  // when the plan has more than one work order of this item (an additional plan got its own work order), each work
+  // order shows only its own plans: work orders take the planned qty in order (WO 1 = Plan 1, WO 2 = the next plans)
+  let woRange = null;
+  if (wo.plan_id) {
+    const [siblings] = await pool.query(
+      'SELECT id, quantity FROM work_orders WHERE plan_id = ? AND item_code = ? ORDER BY id ASC',
+      [wo.plan_id, wo.item_code]
+    );
+    if (siblings.length > 1) {
+      let from = 0;
+      for (const s of siblings) {
+        const q = Number(s.quantity || 0);
+        if (Number(s.id) === Number(workOrderId)) { woRange = { from, to: from + q }; break; }
+        from += q;
+      }
+    }
+  }
+  const inWoRange = (list) => {
+    if (!woRange) return list;
+    let at = 0;
+    return list.filter((p) => {
+      const start = at;
+      at += p.qty || 0;
+      return start >= woRange.from && start < woRange.to;
+    });
+  };
+  const plansOf = (name) => inWoRange(plansOfAll(name));
+  const plansOfAll = (name) => {
+    const base = String(name || '').trim().toLowerCase();
+    if (!base || SETUP_RE.test(name)) return [];
+    const rows = forThisItem(overridesAll).filter((o) => String(o.operation_name || '').replace(SETUP_RE, '').trim().toLowerCase() === base);
+    const lots = new Map();
+    let cur = 0;
+    rows.forEach((o) => {
+      const head = !SETUP_RE.test(String(o.operation_name || ''));
+      const lot = Number(o.lot_no) > 0 ? Number(o.lot_no) : head ? cur + 1 : Math.max(cur, 1);
+      cur = Math.max(cur, lot);
+      if (!lots.has(lot)) lots.set(lot, []);
+      lots.get(lot).push(o);
+    });
+    const setupNo = (o) => Number((String(o.operation_name || '').match(/Setup\s+(\d+)\s*$/i) || [])[1]) || 1;
+    return [...lots.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([lot, list]) => {
+        const sorted = [...list].sort((a, b) => setupNo(a) - setupNo(b));
+        const head = sorted.find((o) => !SETUP_RE.test(String(o.operation_name || ''))) || sorted[0];
+        return {
+          lot,
+          qty: Number(head.planned_qty) > 0 ? Number(head.planned_qty) : null, // null = the whole work order qty
+          startAt: planDt(sorted[0].start_at),
+          endAt: planDt(sorted[sorted.length - 1].end_at),
+          setups: sorted.map((o) => ({
+            cycleMin: Number(o.cycle_time_min || 0),
+            setupMin: Number(o.setup_time_min || 0),
+            startAt: planDt(o.start_at),
+            endAt: planDt(o.end_at)
+          }))
+        };
+      });
+  };
+
+  // Configure Work Order shows only the operations added there (BOM operations are hidden); when the plan has such
+  // operations, only those are offered here too. A plan without them lists its operations as before.
+  const addedBases = new Set(
+    forThisItem(overridesAll).map((o) => String(o.operation_name || '').replace(SETUP_RE, '').trim().toLowerCase()).filter(Boolean)
+  );
+  const isPlannedOp = (name) => !addedBases.size || addedBases.has(String(name || '').replace(SETUP_RE, '').trim().toLowerCase());
 
   const seen = new Set();
   return raw
     .filter((o) => {
       const name = String(o.name || '').trim();
       if (!name || /^(shipment|dispatch)$/i.test(name) || seen.has(name.toLowerCase())) return false;
+      if (!isPlannedOp(name)) return false;
       seen.add(name.toLowerCase());
       return true;
     })
@@ -491,10 +588,45 @@ const getWorkOrderSetups = async (workOrderId) => {
         setupMin: o.setupMin,
         cycleMin: o.cycleMin,
         outsource,
-        plannedQty: plannedQtyFor(o.name)
+        plannedQty: plannedQtyFor(o.name),
+        // planned start / end saved on the production plan (Configure Work Order), 'YYYY-MM-DDTHH:MM' or null
+        startAt: planDt(o.startAt),
+        endAt: planDt(o.endAt),
+        // Plan 1, Plan 2 … of this operation from the production plan (empty when it has none)
+        plans: outsource ? [] : plansOf(o.name)
       };
     });
 };
+// Read only: jobs already scheduled (Production Scheduling) for the work orders of one production plan,
+// shown on Configure Work Order as "Job 1, Job 2 …" under each operation.
+const getPlanScheduledJobs = async (planId) => {
+  const [wos] = await pool.query('SELECT id, wo_number, item_code, quantity FROM work_orders WHERE plan_id = ? ORDER BY id ASC', [planId]);
+  if (!wos.length) return { workOrders: [], jobs: [] };
+  const [rows] = await pool.query(
+    `SELECT j.id, j.work_order_id, j.item_code, j.operation_name, j.qty, j.status, j.execution_type, j.vendor_name,
+            w.workstation_name,
+            DATE_FORMAT(COALESCE(j.actual_start, j.fixed_start, j.baseline_start), '%Y-%m-%d %H:%i') AS start_at
+     FROM prod_schedule_jobs j
+     LEFT JOIN workstations w ON w.id = j.workstation_id
+     WHERE j.work_order_id IN (?)
+     ORDER BY j.id ASC`,
+    [wos.map((w) => w.id)]
+  );
+  return {
+    workOrders: wos.map((w) => ({ id: w.id, woNumber: w.wo_number, itemCode: w.item_code, qty: num(w.quantity) })),
+    jobs: rows.map((j) => ({
+      id: j.id,
+      workOrderId: j.work_order_id,
+      itemCode: j.item_code,
+      operation: j.operation_name,
+      qty: num(j.qty),
+      status: j.status,
+      machine: j.workstation_name || j.vendor_name || '',
+      startAt: j.start_at
+    }))
+  };
+};
+
 /* ------------------------------------------------------------------ */
 /* Jobs                                                                */
 /* ------------------------------------------------------------------ */
@@ -770,6 +902,7 @@ module.exports = {
   getBoard,
   listWorkOrders,
   getWorkOrderSetups,
+  getPlanScheduledJobs,
   createJob,
   updateJob,
   moveJob,

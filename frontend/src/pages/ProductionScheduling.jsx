@@ -325,7 +325,8 @@ const DateTime12 = ({ value, onChange, live = false }) => {
 
 // Searchable dropdown: click, type to filter, arrows + Enter or click to pick.
 // options: [{ value, label, group? }]; onChange gets the picked value as a string.
-const SearchSelect = ({ value, onChange, options, placeholder = 'Select…', disabled = false, className = '', small = false }) => {
+// listMax: tallest the open list may be (px); longer lists scroll inside it
+const SearchSelect = ({ value, onChange, options, placeholder = 'Select…', disabled = false, className = '', small = false, listMax = 340 }) => {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
   const [hi, setHi] = useState(0);
@@ -344,7 +345,7 @@ const SearchSelect = ({ value, onChange, options, placeholder = 'Select…', dis
     const r = btnRef.current.getBoundingClientRect();
     const below = window.innerHeight - r.bottom;
     const up = below < 280 && r.top > below;
-    setPos({ left: r.left, width: Math.max(r.width, 240), top: up ? undefined : r.bottom + 2, bottom: up ? window.innerHeight - r.top + 2 : undefined, maxH: Math.max(160, Math.min(340, (up ? r.top : below) - 16)) });
+    setPos({ left: r.left, width: Math.max(r.width, 240), top: up ? undefined : r.bottom + 2, bottom: up ? window.innerHeight - r.top + 2 : undefined, maxH: Math.max(Math.min(160, listMax), Math.min(listMax, (up ? r.top : below) - 16)) });
     setQ('');
     const idx = options.findIndex((o) => String(o.value) === String(value ?? ''));
     setHi(Math.max(idx, 0));
@@ -505,6 +506,8 @@ const ProductionScheduling = () => {
   const [workOrders, setWorkOrders] = useState([]);
   const [asmId, setAsmId] = useState(''); // assembly (or single part) chosen in the first field of the job form
   const [setups, setSetups] = useState([]);
+  // the production plan (Plan 1, Plan 2 … of Configure Work Order) picked in "Plan a job"; null = none / not used
+  const [planLot, setPlanLot] = useState(null);
   const [job, setJob] = useState({ woId: '', setup: '', qty: 1, machineId: '', operatorId: '', vendor: '', dueDate: '' });
   const [dt, setDt] = useState({ machineId: '', date: baseDate, start: '10:00', end: '10:30', planned: true, reason: '' });
   const [finishAt, setFinishAt] = useState('');
@@ -513,6 +516,15 @@ const ProductionScheduling = () => {
   const [finishDownFrom, setFinishDownFrom] = useState(''); // optional downtime start ('YYYY-MM-DDTHH:MM')
   const [finishDownTo, setFinishDownTo] = useState(''); // optional downtime end
   const [shiftOpen, setShiftOpen] = useState(false);
+  // "Now" button: ON = show the NOW line and limit on-screen entries to the current time; OFF = no now limit (times entered manually)
+  const [nowOn, setNowOn] = useState(() => {
+    try { return localStorage.getItem('productionScheduling.nowOn') === '1'; } catch { return false; }
+  });
+  const toggleNow = () => setNowOn((v) => {
+    const next = !v;
+    try { localStorage.setItem('productionScheduling.nowOn', next ? '1' : '0'); } catch { /* ignore */ }
+    return next;
+  });
   const [kpiOpen, setKpiOpen] = useState(true); // summary cards shown / collapsed (display only)
   const [editJob, setEditJob] = useState(null); // small "edit planned job" box: { id, qty, machineId, operatorId }
   const [actualInput, setActualInput] = useState('');
@@ -897,8 +909,10 @@ const ProductionScheduling = () => {
   const qtyN = Math.max(Number(job.qty) || 0, 0);
 
   const machineFreeAt = (machineId) => {
-    const mine = inHouse.filter((j) => j.machineId === machineId && plan[j.id]);
-    return mine.length ? Math.max(...mine.map((j) => plan[j.id].end)) : viewStart;
+    // Finished (Done) jobs do not keep the machine busy. Unfinished jobs use their real expected times
+    // (the same times the new job is placed after), so an old job from another day is not counted as today's.
+    const mine = inHouse.filter((j) => j.machineId === machineId && j.status !== 'DONE' && actual[j.id]);
+    return Math.max(viewStart, ...mine.map((j) => actual[j.id].end));
   };
   // Machines of this operation as set in Operation Master (e.g. Assembly Fitment -> only the Assembly Fitment workstation)
   const ownMachines = selSetup && !isOutsource && selSetup.workstationIds?.length ? machines.filter((m) => selSetup.workstationIds.includes(m.id)) : [];
@@ -938,16 +952,23 @@ const ProductionScheduling = () => {
   const rowsEff = useMemo(
     () =>
       setupRows.map((r, i) => ({
-        name: `Setup ${i + 1}`,
+        name: `Setup ${r.no || i + 1}`,
+        no: r.no || null,
         cycle: Number(r.cycle) || 0,
         setup: Number(r.setup) || 0,
+        // Setup overtime (min): extra minutes typed on the form, added to this setup's time
+        over: Number(r.over) || 0,
         qty: r.qty !== '' ? Number(r.qty) || 0 : qtyN,
-        machineId: r.machineId ? Number(r.machineId) : jobMachineId || 0
+        machineId: r.machineId ? Number(r.machineId) : jobMachineId || 0,
+        // Start of this setup (Setup 2, 3 ...): from the production plan or typed; empty = right after the previous one
+        startAt: i > 0 ? r.startAt || '' : '',
+        planEnd: r.endAt || ''
       })),
     [setupRows, qtyN, jobMachineId]
   );
   // Start time chosen on the form (empty = automatic: as soon as the machine is free). Urgent job: the hold time.
   const startFixed = job.startAt ? job.startAt.replace('T', ' ') : urgentCtx ? urgentCtx.holdDt : null;
+  const rowFixed = (r) => (r.startAt ? r.startAt.replace('T', ' ') : startFixed);
   // The running job stops exactly when the urgent job starts: what it ran until then is kept,
   // and the rest runs after the urgent job (1. original part  2. urgent job  3. original resumes)
   const heldPatch = useMemo(() => {
@@ -973,11 +994,11 @@ const ProductionScheduling = () => {
       id: -(i + 1),
       machineId: r.machineId,
       qty: r.qty,
-      setupMin: r.setup,
+      setupMin: r.setup + r.over,
       cycleMin: r.cycle,
       actualMin: null,
       isUrgent: !!urgentCtx,
-      fixedStart: startFixed
+      fixedStart: rowFixed(r)
     }));
     let list;
     if (urgentCtx) {
@@ -1003,7 +1024,7 @@ const ProductionScheduling = () => {
       : [];
   const rowOperatorId = (i) => (job.operatorId !== '' ? Number(job.operatorId) : jobPreviews[i] ? defaultOperatorId(rowsEff[i].machineId, jobPreviews[i].start) : null);
   const jobOperatorId = rowOperatorId(0);
-  const jobTotalAll = rowsEff.reduce((s, r) => s + r.setup + r.qty * r.cycle, 0);
+  const jobTotalAll = rowsEff.reduce((s, r) => s + r.setup + r.over + r.qty * r.cycle, 0);
 
   // How busy an operator already is: unfinished jobs assigned to them (directly or as the shift default)
   const operatorLoad = (opId, excludeIds = []) => {
@@ -1038,9 +1059,72 @@ const ProductionScheduling = () => {
     const s = setups.find((x) => x.name === name);
     // default quantity = what is still left to plan for this operation on the work order
     const balance = s && selWo ? Math.max(selWo.qty - (s.plannedQty || 0), 0) : 0;
-    setJob({ ...job, setup: name, machineId: '', operatorId: '', qty: balance > 0 ? balance : selWo ? selWo.qty : job.qty });
-    setSetupRows(s && !s.outsource ? [{ cycle: s.cycleMin, setup: s.setupMin, qty: '', machineId: '' }] : []);
+    // Start time comes from the production plan (Configure Work Order) when it was saved there; otherwise automatic
+    setJob({ ...job, setup: name, machineId: '', operatorId: '', qty: balance > 0 ? balance : selWo ? selWo.qty : job.qty, startAt: s?.startAt || '' });
+    // Setups saved on the production plan ("VMC", "VMC · Setup 2", ...) fill Setup 1, Setup 2 ... automatically
+    // (only when the plain operation is picked; a single "… · Setup N" picked directly stays one row, as before)
+    const re = /\s*·\s*Setup\s+(\d+)\s*$/i;
+    const siblings = s && !s.outsource && !re.test(name)
+      ? setups
+          .filter((x) => x !== s && !x.outsource && re.test(x.name) && x.name.replace(re, '').trim().toLowerCase() === name.trim().toLowerCase() && !(x.plannedQty > 0))
+          .map((x) => ({ x, no: Number(x.name.match(re)[1]) }))
+          .sort((a, b) => a.no - b.no)
+      : [];
+    // Setup 1 (the operation itself) is left out when it is already fully planned and only later setups remain
+    const baseDone = !!s && siblings.length > 0 && !!selWo && (s.plannedQty || 0) >= selWo.qty;
+    const sibRows = siblings.map(({ x, no }) => ({ cycle: x.cycleMin, setup: x.setupMin, qty: '', machineId: '', no, startAt: x.startAt || '', endAt: x.endAt || '' }));
+    if (baseDone && sibRows.length) setJob((prev) => ({ ...prev, startAt: sibRows[0].startAt || '' })); // first remaining setup's start
+    setSetupRows(
+      s && !s.outsource
+        ? [
+            ...(baseDone ? [] : [{ cycle: s.cycleMin, setup: s.setupMin, qty: '', machineId: '', endAt: s.endAt || '' }]),
+            ...sibRows
+          ]
+        : []
+    );
+    // an operation planned as Plan 1, Plan 2 … in Configure Work Order: the next plan not scheduled yet is picked
+    if (s && !s.outsource && (s.plans || []).length > 1) {
+      const list = planStatusList(s);
+      applyPlan(s, list.find((p) => !p.scheduled) || list[0]);
+    } else {
+      setPlanLot(null);
+    }
   };
+  // The plans of an operation with their qty and whether they are already scheduled. Jobs do not store the plan,
+  // so the plans count as scheduled in order: Plan 1 first, then Plan 2 … as far as the qty already scheduled goes.
+  const planStatusList = (s) => {
+    const done = s.plannedQty || 0;
+    let cum = 0;
+    return (s.plans || []).map((p) => {
+      const q = p.qty > 0 ? p.qty : selWo ? selWo.qty : 0;
+      const from = cum;
+      cum += q;
+      return { ...p, q, scheduled: cum <= done + 1e-9, partly: cum > done && from < done };
+    });
+  };
+  // "2 Setup / operation" value: an operation name, or "<operation>#plan<N>" for one of its production plans
+  const pickOperationOrPlan = (v) => {
+    const m = String(v || '').match(/^(.*)#plan(\d+)$/);
+    if (!m) { pickOperation(v); return; }
+    const s = setups.find((x) => x.name === m[1]);
+    pickOperation(m[1]);
+    const p = s && planStatusList(s).find((x) => String(x.lot) === m[2]);
+    if (p) applyPlan(s, p);
+  };
+  // Load one plan: its qty, its start and its own setups (net / setup time) into the job
+  const applyPlan = (s, p) => {
+    if (!p) return;
+    setPlanLot(p.lot);
+    setJob((prev) => ({ ...prev, setup: s.name, machineId: '', operatorId: '', qty: p.q, startAt: p.startAt || '' }));
+    setSetupRows(p.setups.map((x) => ({ cycle: x.cycleMin, setup: x.setupMin, qty: '', machineId: '', endAt: x.endAt || '' })));
+  };
+  // Setup / operation list: one entry per operation — its "… · Setup 2, 3 ..." are planned together with it
+  const SETUP_NAME_RE = /\s*·\s*Setup\s+(\d+)\s*$/i;
+  const setupGroupOf = (s) => {
+    if (!SETUP_NAME_RE.test(s.name)) return setups.filter((x) => x === s || (SETUP_NAME_RE.test(x.name) && x.name.replace(SETUP_NAME_RE, '').trim().toLowerCase() === s.name.trim().toLowerCase()));
+    return [s];
+  };
+  const isGroupedSetup = (s) => SETUP_NAME_RE.test(s.name) && setups.some((x) => !SETUP_NAME_RE.test(x.name) && x.name.trim().toLowerCase() === s.name.replace(SETUP_NAME_RE, '').trim().toLowerCase());
 
   // First field: choose the assembly. With sub-parts, the Part field appears next; a single part is selected straight away.
   const pickAssembly = (id) => {
@@ -1052,6 +1136,7 @@ const ProductionScheduling = () => {
   const pickWorkOrder = async (id) => {
     const wo = workOrders.find((w) => String(w.id) === String(id));
     setJob({ ...job, woId: id, setup: '', machineId: '', operatorId: '', qty: wo ? wo.qty : 1 });
+    setPlanLot(null);
     setSetupRows([]);
     setSetups([]);
     if (wo) {
@@ -1089,17 +1174,17 @@ const ProductionScheduling = () => {
             method: 'POST',
             body: {
               ...base,
-              operation: rowsEff.length > 1 ? `${selSetup.name} · ${r.name}` : selSetup.name,
+              operation: rowsEff.length > 1 || r.no ? `${selSetup.name} · ${r.name}` : selSetup.name,
               executionType: 'IN_HOUSE',
               machineId: r.machineId,
               operatorId: rowOperatorId(i),
-              setupMin: r.setup,
+              setupMin: r.setup + r.over,
               cycleMin: r.cycle,
               qty: r.qty,
               // Plan = how it looked when scheduled (never moves afterwards)
               baselineStart: jobPreviews[i] ? absToDt(jobPreviews[i].start) : null,
               baselineEnd: jobPreviews[i] ? absToDt(jobPreviews[i].end) : null,
-              fixedStart: startFixed,
+              fixedStart: rowFixed(r),
               ...(urgentCtx ? { isUrgent: true, beforeJobId: urgentCtx.heldId } : {})
             }
           });
@@ -1109,6 +1194,7 @@ const ProductionScheduling = () => {
       setAsmId('');
       setSetupRows([]);
       setSetups([]);
+      setPlanLot(null);
       setPlanOpen(false);
       setPresetMachineId(null);
       setUrgentCtx(null);
@@ -1355,9 +1441,10 @@ const ProductionScheduling = () => {
     actualEnd: absToDt(endAbs ?? (nowAbs > r.a.start && nowAbs < r.a.end ? nowAbs : r.a.end)),
     actualOperatorId: operatorOf(r) || null
   });
-  // The job's work inside the shift being viewed (Day plan window), up to now: what "Complete this shift" would save
+  // The job's work inside the shift being viewed (Day plan window): what "Complete this shift" would save
+  // Now ON: only up to the current time. Now OFF: the whole shift (times are entered manually)
   const shiftPart = (r) => {
-    const we = Math.min(winE, nowAbs);
+    const we = nowOn ? Math.min(winE, nowAbs) : winE;
     const segs = (r.a.segs || []).filter((g) => Math.min(g.e, we) > Math.max(g.s, winS));
     if (!segs.length || we <= winS) return null;
     const s = Math.max(segs[0].s, winS);
@@ -1522,7 +1609,7 @@ const ProductionScheduling = () => {
   const trackBackground = (machineId, lane = 'actual') => (
     <>
       {ticks.map((t) => <div key={`g${t}`} className="absolute top-0 bottom-0 border-l border-slate-100" style={{ left: `${pct(dayIdx * DAY + t)}%` }} />)}
-      {nowAbs > winS && nowAbs < winE && <div className="absolute top-0 bottom-0 border-l-2 border-dashed border-red-500 z-10 pointer-events-none" style={{ left: `${pct(nowAbs)}%` }} />}
+      {nowOn && nowAbs > winS && nowAbs < winE && <div className="absolute top-0 bottom-0 border-l-2 border-dashed border-red-500 z-10 pointer-events-none" style={{ left: `${pct(nowAbs)}%` }} />}
       {shifts.map((s) => {
         const bk = shBreak(s);
         if (!bk) return null;
@@ -1667,7 +1754,7 @@ const ProductionScheduling = () => {
       .filter(({ sg }) => sg.e > winS && sg.s < winE)
       .flatMap(({ sg, i }) => {
         // a running job is in process: solid up to NOW (worked so far), dashed after NOW (still to do)
-        const splitAt = mode === 'actual' && r.status === 'RUNNING' && sg.s < nowAbs && nowAbs < sg.e ? nowAbs : null;
+        const splitAt = nowOn && mode === 'actual' && r.status === 'RUNNING' && sg.s < nowAbs && nowAbs < sg.e ? nowAbs : null;
         const basePieces = splitAt ? [{ s: sg.s, e: splitAt }, { s: splitAt, e: sg.e }] : [{ s: sg.s, e: sg.e }];
         // the bar stops where a breakdown is drawn and goes on after it, so the grey breakdown block never hides the bar's text
         const cuts = mode === 'actual'
@@ -1685,7 +1772,9 @@ const ProductionScheduling = () => {
         const w = pct(pc.e) - l;
         if (w <= 0.15) return null;
         // dashed = still only expected: a pending job, or the part of a held job that runs after the hold
-        const projected = mode === 'actual' && (r.status === 'PENDING' || (r.status === 'RUNNING' && pc.s >= nowAbs) || (r.status === 'HOLD' && i >= (r.a.workedN || 0)) || (r.resumeAfter > 0 && pc.s >= r.resumeAfter));
+        // Now OFF: a running job is not split at the clock — what is not yet recorded as worked stays dashed (in process),
+        // so it never looks finished (solid green) before it is marked Done
+        const projected = mode === 'actual' && (r.status === 'PENDING' || (nowOn && r.status === 'RUNNING' && pc.s >= nowAbs) || (!nowOn && r.status === 'RUNNING' && i >= (r.a?.workedN || 0)) || (r.status === 'HOLD' && i >= (r.a.workedN || 0)) || (r.resumeAfter > 0 && pc.s >= r.resumeAfter));
         const late = mode === 'actual' && sg.e - excuse > (r.p ? r.p.end : sg.e);
         const lateEdge = late && pc.e === sg.e; // the red end stripe only at the real end of the bar
         return (
@@ -1778,7 +1867,9 @@ const ProductionScheduling = () => {
   }
 
   // Plan a job form: used in the "Plan a job" tab and in the "+ Plan job" pop-up on the Day plan
-  const planJobForm = (
+  // wide = the "+ Plan job" pop-up: landscape layout (job details on the left, setups and timing on the right).
+  // Same fields and the same logic in both layouts — only the arrangement differs.
+  const planJobFormFor = (wide) => (
     <Section title="Plan a job" hint="times are calculated for you">
         {urgentCtx && (
           <div className="bg-rose-50 border border-rose-200 rounded-lg p-2.5 text-xs text-rose-800 flex items-start justify-between gap-2">
@@ -1791,7 +1882,10 @@ const ProductionScheduling = () => {
             <button className="text-rose-400 hover:text-rose-700" onClick={() => setUrgentCtx(null)} title="Cancel urgent job"><X size={14} /></button>
           </div>
         )}
-      <div className="space-y-2 text-[11px] text-slate-500">
+      <div className={wide ? 'grid grid-cols-1 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)] gap-5 items-start text-[11px] text-slate-500' : 'space-y-2 text-[11px] text-slate-500'}>
+      {/* left (wide) — job details: work order, operation, quantity, operator, machine */}
+      <div className={wide ? 'space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5' : 'space-y-2'}>
+        {wide && <div className="flex items-center gap-1.5 pb-1 text-xs font-semibold text-slate-700 border-b border-slate-200"><ClipboardList size={13} className="text-indigo-500" /> Job details</div>}
         <label className="block"><b className="text-indigo-600">1</b> Assembly / main part (from work orders)
           <SearchSelect
             value={asmId}
@@ -1854,20 +1948,57 @@ const ProductionScheduling = () => {
         <label className="block"><b className="text-indigo-600">2</b> Setup / operation
           <SearchSelect
             disabled={!setups.length}
-            value={job.setup}
-            onChange={pickOperation}
+            value={planLot != null && (selSetup?.plans || []).length > 1 ? `${job.setup}#plan${planLot}` : job.setup}
+            onChange={pickOperationOrPlan}
             placeholder={job.woId && !setups.length ? (setupsError ? `Could not load operations: ${setupsError}` : 'No operations found for this work order') : 'Select setup…'}
-            options={[...setups]
-              .map((s) => {
-                const planned = s.plannedQty || 0;
-                const woQty = selWo ? selWo.qty : 0;
-                const full = planned >= woQty && planned > 0;
-                const status = !planned ? ' • not planned yet' : full ? ' • fully planned ✓' : ` • ${planned} of ${woQty} planned`;
-                return { full, value: s.name, group: full ? 'Already planned' : 'Still to plan', label: `${s.name} (${s.outsource ? 'Outsource' : s.type === 'Other' ? 'In-house' : s.type})${status}` };
+            options={setups
+              .filter((s) => !isGroupedSetup(s))
+              .flatMap((s) => {
+                // an operation with Plan 1, Plan 2 … (Configure Work Order): one entry per plan, each scheduled on its own;
+                // plans already scheduled are not listed
+                if (!s.outsource && (s.plans || []).length > 1) {
+                  const kind = s.type === 'Other' ? 'In-house' : s.type;
+                  return planStatusList(s).map((p, k) => ({
+                    full: p.scheduled,
+                    value: `${s.name}#plan${p.lot}`,
+                    group: p.scheduled ? 'Already planned' : 'Still to plan',
+                    label: `${s.name} (${kind}) • Plan ${k + 1} • ${p.q} qty${p.setups.length > 1 ? ` • ${p.setups.length} setups` : ''} • ${p.partly ? 'partly scheduled' : 'not scheduled'}`
+                  }));
+                }
+                return [s];
               })
+              .map((s) => {
+                if (s.value) return s; // a plan entry, built above
+                // one entry per operation: its setups count together (all planned = fully planned)
+                const grp = setupGroupOf(s);
+                const woQty = selWo ? selWo.qty : 0;
+                const doneCnt = grp.filter((x) => (x.plannedQty || 0) >= woQty && (x.plannedQty || 0) > 0).length;
+                const planned = s.plannedQty || 0;
+                const full = doneCnt === grp.length;
+                const status = grp.length > 1
+                  ? (full ? ' • fully planned ✓' : doneCnt ? ` • ${doneCnt} of ${grp.length} setups planned` : ' • not planned yet')
+                  : (!planned ? ' • not planned yet' : full ? ' • fully planned ✓' : ` • ${planned} of ${woQty} planned`);
+                const setupsTxt = grp.length > 1 ? ` • ${grp.length} setups` : '';
+                return { full, value: s.name, group: full ? 'Already planned' : 'Still to plan', label: `${s.name} (${s.outsource ? 'Outsource' : s.type === 'Other' ? 'In-house' : s.type})${setupsTxt}${status}` };
+              })
+              // operations already fully planned are not listed — only what is still to plan
+              .filter((o) => !o.full)
               .sort((a, b) => Number(a.full) - Number(b.full))}
           />
         </label>
+        {/* the picked production plan (Plan 1, Plan 2 … from Configure Work Order) and how far the plans are scheduled */}
+        {selWo && selSetup && planLot != null && (selSetup.plans || []).length > 1 && (() => {
+          const list = planStatusList(selSetup);
+          const k = list.findIndex((p) => p.lot === planLot);
+          const total = list.reduce((t, p) => t + p.q, 0);
+          const schedQty = Math.min(selSetup.plannedQty || 0, selWo.qty);
+          return (
+            <span className="block -mt-1 text-[10px] leading-snug text-slate-500">
+              <b className="text-indigo-700">Plan {k + 1}</b>{k >= 0 ? ` • ${list[k].q} qty${list[k].startAt ? ` • plan start ${list[k].startAt.replace('T', ' ')}` : ''}` : ''}
+              <span className="block">{list.length} plans • {total} / {selWo.qty} planned • {schedQty} scheduled</span>
+            </span>
+          );
+        })()}
         <div className="grid grid-cols-2 gap-2">
           <label className="block"><b className="text-indigo-600">3</b> Quantity
             <input type="number" min="1" className={`${inputCls} block w-full`} value={job.qty} onChange={(e) => setJob({ ...job, qty: e.target.value })} />
@@ -1945,62 +2076,129 @@ const ProductionScheduling = () => {
         {selSetup && isOutsource && (
           <div className="bg-indigo-50/60 border border-indigo-100 rounded-md px-2.5 py-2 text-xs text-slate-700">Vendor job • Qty <b>{qtyN}</b></div>
         )}
+      </div>
+      {/* right (wide) — setups, start / end time, and the save button */}
+      <div className="space-y-2 min-w-0">
+        {wide && (
+          <div className="flex items-center gap-1.5 pb-1 text-xs font-semibold text-slate-700 border-b border-slate-200"><CalendarClock size={13} className="text-indigo-500" /> Setups &amp; timing</div>
+        )}
+        {wide && !selSetup && (
+          <div className="flex h-40 items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50/50 text-xs text-slate-400">
+            Pick the work order and the operation on the left — its setups, machine and times appear here.
+          </div>
+        )}
         {selSetup && !isOutsource && (
           <div className="border border-slate-200 rounded-lg p-2.5 space-y-2">
             <div className="flex items-center justify-between">
               <div className="text-xs font-medium text-slate-700">Setups for {selSetup.name} <span className="font-normal text-slate-400">— each setup has its own cycle time</span></div>
               <button className={btnGhost} onClick={addSetupRow}><Plus size={12} /> Add setup</button>
             </div>
-            {rowsEff.map((r, i) => (
-              <div key={i} className="bg-slate-50 border border-slate-100 rounded-md p-2 space-y-1.5">
-                <div className="flex items-end gap-2">
-                  <label className="flex-1 text-xs font-semibold text-slate-800">{r.name}
-                    <div className="relative mt-1">
-                      <input type="number" min="0" className={`${inputCls} block w-full pr-10 font-normal`} placeholder="Time per piece" value={setupRows[i].cycle} onChange={(e) => setRow(i, { cycle: e.target.value })} />
-                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 pointer-events-none">min</span>
-                    </div>
-                  </label>
-                  <button className="p-1.5 mb-0.5 text-slate-400 hover:text-rose-600 disabled:opacity-30" disabled={rowsEff.length === 1} onClick={() => removeSetupRow(i)} title="Remove setup"><Trash2 size={14} /></button>
-                </div>
-                <div className="flex flex-wrap justify-between gap-x-3 text-xs text-slate-700">
-                  <span><b>{r.name}</b> = {r.qty} × {r.cycle}m = <b className="text-indigo-700">{r.qty * r.cycle}m</b> <span className="text-slate-500">({fmtDur(r.qty * r.cycle)})</span>{r.setup > 0 && <span className="text-slate-400"> + {r.setup}m setup</span>}</span>
-                  {jobPreviews[i] && <span className="text-slate-500">{stamp(jobPreviews[i].start)} → {stamp(jobPreviews[i].end)}</span>}
-                </div>
-              </div>
-            ))}
+            {/* One horizontal row per setup (fits the form, no side scroll):
+                Setup | Execution time | Machine | Start → End | remove */}
+            <div className="rounded-lg border border-slate-200 bg-white">
+              <table className="w-full table-fixed text-xs">
+                <colgroup>
+                  <col className="w-[96px]" />
+                  <col className="w-[104px]" />
+                  <col className="w-[104px]" />
+                  <col />
+                  <col className="w-[300px]" />
+                  <col className="w-[32px]" />
+                </colgroup>
+                <thead className="bg-slate-50 border-b border-slate-100">
+                  <tr className="text-[10px] font-medium text-slate-500 whitespace-nowrap">
+                    <th className="px-2 py-1.5 text-left">Setup</th>
+                    <th className="px-1 py-1.5 text-left text-indigo-600">Execution time</th>
+                    <th className="px-1 py-1.5 text-left text-amber-600">Setup overtage</th>
+                    <th className="px-1 py-1.5 text-left">Machine</th>
+                    <th className="px-1 py-1.5 text-left">Start time <span className="font-normal text-slate-400">→ end (auto)</span></th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {rowsEff.map((r, i) => {
+                    return (
+                      <tr key={i} className="align-middle">
+                        <td className="px-2 py-2">
+                          <div className="flex items-center gap-1">
+                            <span className="h-5 min-w-[1.4rem] px-1 flex items-center justify-center rounded bg-indigo-100 text-[10px] font-bold text-indigo-700">S{r.name.replace(/\D/g, '') || i + 1}</span>
+                            <span className="font-semibold text-slate-800 truncate">{r.name}</span>
+                          </div>
+                          {r.planEnd && <div className="mt-0.5 text-[9px] leading-tight text-slate-400" title="End saved on the production plan">Plan end {new Date(r.planEnd).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true })}</div>}
+                        </td>
+                        {/* Execution time comes from the work order / production plan (net time and setup time are not edited here) */}
+                        <td className="px-1 py-2 whitespace-nowrap" title={`${r.qty} × ${r.cycle}m + ${r.setup}m setup`}>
+                          <span className="inline-flex h-7 items-center rounded-md border border-indigo-100 bg-indigo-50 px-2 font-semibold text-indigo-700">{Math.round((r.setup + r.qty * r.cycle) * 100) / 100} min</span>
+                        </td>
+                        {/* Setup overtime: extra minutes for this setup — added to its time, so its end moves later */}
+                        <td className="px-1 py-2">
+                          <div className="relative">
+                            <input type="number" min="0" placeholder="0" title="Setup overtage (min) — added to this setup's time"
+                              className="h-7 w-full pl-2 pr-8 text-xs border border-amber-200 rounded-md bg-amber-50/60 focus:outline-none focus:ring-2 focus:ring-amber-200 focus:border-amber-400"
+                              value={setupRows[i].over ?? ''} onChange={(e) => setRow(i, { over: e.target.value })} />
+                            <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 pointer-events-none">min</span>
+                          </div>
+                        </td>
+                        <td className="px-1 py-2">
+                          {/* Machine of this setup — by default the machine chosen in 4, can be changed per setup */}
+                          <SearchSelect
+                            small
+                            listMax={170}
+                            disabled={!candidates.length}
+                            value={r.machineId || ''}
+                            onChange={(v) => setRow(i, { machineId: v })}
+                            placeholder="—"
+                            options={candidates.map((m) => ({ value: m.id, label: `${m.name} • free ${stamp(machineFreeAt(m.id))}${m.id === bestId ? ' ★' : ''}` }))}
+                          />
+                        </td>
+                        <td className="px-1 py-2">
+                          {/* Start of this setup — fetched from the production plan; Setup 1 = the Start time in 6. End = start + final time */}
+                          <div className="rounded-md border border-blue-300 bg-blue-50 px-1 py-1 [&>span]:flex-nowrap [&>span]:gap-0.5 [&_select]:h-7 [&_select]:text-[11px] [&_input]:h-7 [&_input]:text-[11px] [&_input]:px-1 [&_input[type=date]]:w-[108px]">
+                            <DateTime12
+                              value={(i === 0 ? job.startAt : r.startAt) || (jobPreviews[i] ? toInputDt(jobPreviews[i].start) : '')}
+                              onChange={(v) => (i === 0 ? setJob({ ...job, startAt: v }) : setRow(i, { startAt: v }))}
+                            />
+                          </div>
+                          <div className="mt-1 flex items-center gap-1 text-[11px] text-slate-600">
+                            <Clock size={11} className="text-indigo-400" />
+                            <span>ends <b className="text-indigo-800">{jobPreviews[i] ? dtLabel(jobPreviews[i].end) : '—'}</b></span>
+                            {i > 0 && r.startAt && <button className="ml-auto text-[10px] text-indigo-600 hover:underline" onClick={() => setRow(i, { startAt: '' })}>Auto</button>}
+                          </div>
+                        </td>
+                        <td className="py-2 text-center">
+                          <button className="p-1 text-slate-400 hover:text-rose-600 disabled:opacity-30" disabled={rowsEff.length === 1} onClick={() => removeSetupRow(i)} title="Remove setup"><Trash2 size={13} /></button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
             <div className="flex justify-between text-xs text-slate-700 bg-indigo-50/60 border border-indigo-100 rounded-md px-2.5 py-1.5">
-              <span>Total <b className="text-indigo-700">{fmtDur(jobTotalAll)}</b>{rowsEff.length > 1 && <span className="text-slate-400"> ({rowsEff.map((r) => fmtDur(r.setup + r.qty * r.cycle)).join(' + ')})</span>}</span>
+              <span>Total <b className="text-indigo-700">{fmtDur(jobTotalAll)}</b>{rowsEff.length > 1 && <span className="text-slate-400"> ({rowsEff.map((r) => fmtDur(r.setup + r.over + r.qty * r.cycle)).join(' + ')})</span>}</span>
               {opName(jobOperatorId) && <span>Operator <b>{opName(jobOperatorId)}</b></span>}
             </div>
           </div>
         )}
         {selSetup && !isOutsource && (
           <div className="space-y-1.5">
-            <div className="grid grid-cols-[1fr_auto_1fr_auto_1fr] items-end gap-2 rounded-lg border-2 border-indigo-200 bg-white p-2.5">
-              <label className="text-[11px] text-slate-500">
-                <b className="text-indigo-600">6</b> <span className="font-medium text-slate-700">Start time</span>
-                <div className="mt-1">
-                  <DateTime12
-                    value={job.startAt || (jobPreviews[0] ? toInputDt(jobPreviews[0].start) : '')}
-                    onChange={(v) => setJob({ ...job, startAt: v })}
-                  />
+            {/* Start time is set per setup in the table above (Setup 1 start = the job's start) */}
+            {/* Start / End saved on the production plan for this operation (and its last setup) */}
+            {(() => {
+              const re = /\s*·\s*Setup\s+(\d+)\s*$/i;
+              const base = selSetup.name.replace(re, '').trim().toLowerCase();
+              const group = re.test(selSetup.name) ? [selSetup] : setups.filter((x) => x.name.replace(re, '').trim().toLowerCase() === base);
+              const st = selSetup.startAt;
+              const en = group.map((x) => x.endAt).filter(Boolean).sort().pop();
+              if (!st && !en) return null;
+              const fmt = (v) => new Date(v).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true });
+              return (
+                <div className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+                  From production plan: start <b>{st ? fmt(st) : '—'}</b> → end <b>{en ? fmt(en) : '—'}</b>
+                  {st && job.startAt !== st && <button className="ml-2 text-indigo-600 hover:underline" onClick={() => setJob({ ...job, startAt: st })}>Use plan start</button>}
                 </div>
-              </label>
-              <span className="pb-2 text-slate-300">+</span>
-              <div className="text-[11px] text-slate-500">
-                <span className="font-medium text-slate-700">Planned duration</span>
-                <div className="mt-1 h-8 px-2 flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800">
-                  <Clock size={13} className="text-slate-400" /> {durHM(jobTotalAll)}
-                </div>
-              </div>
-              <span className="pb-2 text-indigo-400">→</span>
-              <div className="text-[11px] text-slate-500">
-                <span className="font-medium text-indigo-700">End time</span> <span className="text-slate-400">(auto)</span>
-                <div className="mt-1 h-8 px-2 flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-800">
-                  <Clock size={13} className="text-indigo-400" /> {jobPreviews.length ? dtLabel(jobPreviews[jobPreviews.length - 1].end) : '—'}
-                </div>
-              </div>
-            </div>
+              );
+            })()}
             {jobPreviews.length > 0 && (
               <div className="flex items-start justify-between gap-2 rounded-md bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-slate-600">
                 <span>
@@ -2029,6 +2227,7 @@ const ProductionScheduling = () => {
         <button className={`${btnPrimary} w-full`} disabled={!selSetup || !qtyN || (!isOutsource && (!jobMachineId || rowsEff.some((r) => !r.qty) || !!planBlocked))} onClick={planJob}>
           <Plus size={14} /> {isOutsource ? 'Send to vendor' : urgentCtx ? 'Add urgent job' : rowsEff.length > 1 ? `Add ${rowsEff.length} setups to schedule` : 'Add to schedule'}
         </button>
+      </div>
       </div>
     </Section>
   );
@@ -2090,6 +2289,13 @@ const ProductionScheduling = () => {
         </div>
         <div className="flex flex-nowrap items-center gap-1.5 py-1">
           <button className="h-7 px-2 text-[11px] rounded-md border border-slate-200 bg-white hover:bg-slate-50" onClick={() => setDayIdx(0)}>Today</button>
+          <button
+            className={`h-7 px-2 flex items-center gap-1 text-[11px] rounded-md border whitespace-nowrap ${nowOn ? 'border-red-300 bg-red-50 text-red-700 hover:bg-red-100' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}`}
+            onClick={toggleNow}
+            title={nowOn ? 'Now is ON: the NOW line is shown and entries stop at the current time. Click to turn off.' : 'Now is OFF: no NOW line and no current-time limit. Click to turn on.'}
+          >
+            <Clock size={12} /> Now {nowOn ? 'ON' : 'OFF'}
+          </button>
           <button className="h-7 px-2 flex items-center gap-1 text-[11px] rounded-md border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 whitespace-nowrap" onClick={downloadDailyReport} title="Download the Daily Production Report for the selected day (choose Save as PDF)"><Download size={12} /> Report</button>
           <div className="h-7 flex items-center bg-white border border-slate-200 rounded-md">
             <button className="px-1 h-full hover:bg-slate-50 disabled:opacity-30" disabled={dayIdx <= MIN_DAY_IDX} onClick={() => setDayIdx((d) => Math.max(d - 1, MIN_DAY_IDX))}><ChevronLeft size={13} /></button>
@@ -2104,7 +2310,7 @@ const ProductionScheduling = () => {
       {view === 'plan' && (
         <div className="grid lg:grid-cols-2 gap-4 items-start">
           {/* Plan a job */}
-          {planJobForm}
+          {planJobFormFor(false)}
 
           {/* Downtime */}
           <Section title="Schedule downtime">
@@ -2189,7 +2395,7 @@ const ProductionScheduling = () => {
                   {ticks.map((t) => (
                     <div key={t} className="absolute bottom-0 text-[10px] text-slate-500" style={{ left: `${pct(dayIdx * DAY + t)}%`, transform: t === gStart ? 'none' : t === gEnd ? 'translateX(-100%)' : 'translateX(-50%)' }}>{hourLabel(t)}</div>
                   ))}
-                  {nowAbs > winS && nowAbs < winE && <div className="absolute -bottom-0.5 z-20 -translate-x-1/2 px-1.5 py-px rounded bg-red-600 text-white text-[9px] font-bold" style={{ left: `${pct(nowAbs)}%` }}>NOW</div>}
+                  {nowOn && nowAbs > winS && nowAbs < winE && <div className="absolute -bottom-0.5 z-20 -translate-x-1/2 px-1.5 py-px rounded bg-red-600 text-white text-[9px] font-bold" style={{ left: `${pct(nowAbs)}%` }}>NOW</div>}
                 </div>
               </div>
               {loading && Array.from({ length: 5 }, (_, i) => (
@@ -2536,10 +2742,10 @@ const ProductionScheduling = () => {
       {/* "+ Plan job" pop-up: the same Plan a job form, opened from the Day plan */}
       {planOpen && (
         <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-4 overflow-y-auto" onClick={closePlan}>
-          <div className="relative w-full max-w-2xl my-6" onClick={(e) => e.stopPropagation()}>
+          <div className="relative w-full max-w-[1320px] my-6" onClick={(e) => e.stopPropagation()}>
             <button className="absolute right-3 top-2 z-10 p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100" onClick={closePlan} title="Close"><X size={18} /></button>
             {presetMachineId && <div className="mb-2 text-xs text-white/90">Planning on <b>{machineName(presetMachineId)}</b> (pick a setup of the same machine type)</div>}
-            <div className="shadow-2xl rounded-xl">{planJobForm}</div>
+            <div className="shadow-2xl rounded-xl">{planJobFormFor(true)}</div>
           </div>
         </div>
       )}
@@ -2787,7 +2993,7 @@ const ProductionScheduling = () => {
                           );
                         })()
                       ) : (
-                        <div className="text-[10px] text-slate-500">Open the Day plan shift in which this job worked (it must have started) to record it.</div>
+                        <div className="text-[10px] text-slate-500">{nowOn ? 'Open the Day plan shift in which this job worked (it must have started — Now is ON) to record it.' : 'Open the Day plan shift in which this job worked to record it.'}</div>
                       )}
                     </div>
                   );

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Card, Modal, FormControl, StatusBadge, SearchableSelect, Tabs, Button, DataTable } from '../components/ui.jsx';
 import DrawingPreviewModal from '../components/DrawingPreviewModal.jsx';
@@ -16,6 +16,52 @@ import { PipeCalcFields, FlangeFields, isFlangeShape } from '../components/Shape
 import LineDimensionEditor, { PREFIX_TO_CALC_SHAPE } from '../components/LineDimensionEditor.jsx';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000');
+
+// Date + 12-hour time picker (same style as Production Scheduling): date, hour 01–12, minutes, AM/PM.
+// value / onChange use 'YYYY-MM-DDTHH:MM' (24-hour) like a datetime-local input.
+const PlanDateTime12 = ({ value, onChange }) => {
+  const [d = '', t = '08:00'] = String(value || '').split('T');
+  const [hh = '08', mm = '00'] = String(t || '08:00').split(':');
+  const h24 = Number(hh) || 0;
+  const pm = h24 >= 12;
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  const [minDraft, setMinDraft] = useState(null);
+  const emit = (date, nh12, nm, npm) => {
+    if (!date) return;
+    const H = (Number(nh12) % 12) + (npm ? 12 : 0);
+    onChange(`${date}T${String(H).padStart(2, '0')}:${String(nm).padStart(2, '0')}`);
+  };
+  const commitMin = () => {
+    if (minDraft === null) return;
+    const v = Math.min(Math.max(Number(minDraft) || 0, 0), 59);
+    setMinDraft(null);
+    emit(d, h12, v, pm);
+  };
+  // compact sizes so Start + End fit in one row of the setups table
+  const cls = 'h-7 px-1 border border-slate-200 rounded text-[11px] bg-white';
+  return (
+    <span className="inline-flex items-center gap-0.5 flex-nowrap whitespace-nowrap">
+      <input type="date" className={`${cls} w-[108px]`} value={d} onChange={(e) => e.target.value && emit(e.target.value, h12, mm, pm)} />
+      <select className={`${cls} w-[44px]`} value={h12} onChange={(e) => emit(d, e.target.value, mm, pm)} title="Hour">
+        {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{String(n).padStart(2, '0')}</option>)}
+      </select>
+      <span className="text-slate-400">:</span>
+      <input
+        type="text" inputMode="numeric" maxLength={2} title="Minutes (00–59)"
+        className={`${cls} w-8 text-center`}
+        value={minDraft ?? String(mm).padStart(2, '0')}
+        onFocus={(e) => e.target.select()}
+        onChange={(e) => setMinDraft(e.target.value.replace(/\D/g, '').slice(0, 2))}
+        onBlur={commitMin}
+        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitMin(); } }}
+      />
+      <select className={`${cls} w-[48px]`} value={pm ? 'PM' : 'AM'} onChange={(e) => emit(d, h12, mm, e.target.value === 'PM')} title="AM / PM">
+        <option value="AM">AM</option>
+        <option value="PM">PM</option>
+      </select>
+    </span>
+  );
+};
 
 const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
   const navigate = useNavigate();
@@ -420,7 +466,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       });
       if (response.ok) {
         const data = await response.json();
-        setSelectedPlanConfig({ ...data, wo_count: plan.wo_count });
+        setSelectedPlanConfig({ ...data, target_qty: data.saved_target_qty ?? data.target_qty, wo_count: plan.wo_count });
         setConfigModalOpen(true);
         setActiveConfigTab('ops');
       } else {
@@ -437,6 +483,11 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
   // ── Configure Work Order: add / edit operations for THIS plan only (BOM unchanged; before work orders exist) ──
   const [opEditor, setOpEditor] = useState(null); // { op_ref?, operation_name, workstation, process_type, cycle_time_min, setup_time_min, hourly_rate, source_item }
   const [savingOp, setSavingOp] = useState(false);
+  // Start of the first operation ('YYYY-MM-DDTHH:MM'); empty = plan start date at 08:00. Display only (not saved).
+  const [opStartAt, setOpStartAt] = useState('');
+  // Start / End of each setup row as shown in the operation form (row 0 = the operation itself), saved with it
+  const editorTimesRef = useRef([]);
+  useEffect(() => { setOpStartAt(''); }, [selectedPlanConfig?.id]);
   const [operationsMaster, setOperationsMaster] = useState([]);
   useEffect(() => {
     if (!configModalOpen || operationsMaster.length) return;
@@ -447,6 +498,21 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       .catch(() => {});
   }, [configModalOpen]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!configModalOpen) setOpEditor(null); }, [configModalOpen]);
+  // Configure Work Order opens as a page: start at its top
+  useEffect(() => {
+    if (configModalOpen) setTimeout(() => document.querySelector('.cwo-page')?.scrollIntoView({ block: 'start' }), 0);
+  }, [configModalOpen]);
+  // Jobs already scheduled in Production Scheduling for this plan's work orders (read only: Job 1, Job 2 … per operation)
+  const [planSchedJobs, setPlanSchedJobs] = useState({ workOrders: [], jobs: [] });
+  useEffect(() => {
+    const id = selectedPlanConfig?.id;
+    if (!configModalOpen || !id) { setPlanSchedJobs({ workOrders: [], jobs: [] }); return; }
+    const token = localStorage.getItem('authToken');
+    fetch(`${API_BASE}/production-scheduling/plans/${id}/jobs`, { headers: { 'Authorization': `Bearer ${token}` } })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => setPlanSchedJobs(d && Array.isArray(d.jobs) ? d : { workOrders: [], jobs: [] }))
+      .catch(() => {});
+  }, [configModalOpen, selectedPlanConfig?.id]);
 
   const reloadPlanConfig = async () => {
     if (!selectedPlanConfig?.id) return;
@@ -454,7 +520,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
     const response = await fetch(`${API_BASE}/production-plans/${selectedPlanConfig.id}`, { headers: { 'Authorization': `Bearer ${token}` } });
     if (response.ok) {
       const data = await response.json();
-      setSelectedPlanConfig(prev => ({ ...data, wo_count: prev?.wo_count || 0 }));
+      setSelectedPlanConfig(prev => ({ ...data, target_qty: data.saved_target_qty ?? data.target_qty, wo_count: prev?.wo_count || 0 }));
     }
   };
 
@@ -467,29 +533,319 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
 
   const startAddOperation = () => setOpEditor({
     op_ref: null, operation_name: '', workstation: '', process_type: 'In-House',
-    cycle_time_min: '', setup_time_min: '', hourly_rate: '', source_item: planSourceItems()[0] || ''
+    cycle_time_min: '', setup_time_min: '', hourly_rate: '', source_item: planSourceItems()[0] || '',
+    extra_setups: [], extra_lots: []
   });
-  const startEditOperation = (op) => setOpEditor({
-    op_ref: op.op_ref, operation_name: op.operation_name || '', workstation: op.workstation || '',
-    process_type: op.process_type || op.operation_type || 'In-House',
-    cycle_time_min: parseFloat(op.cycle_time_min) || Math.round(parseFloat(op.net_time || op.base_time || 0) * 60) || '',
-    setup_time_min: parseFloat(op.setup_time_min) || '', hourly_rate: parseFloat(op.hourly_rate) || '',
-    source_item: op.source_item || ''
+  const startEditOperation = (op) => {
+    const fields = {
+      operation_name: op.operation_name || '', workstation: op.workstation || '',
+      process_type: op.process_type || op.operation_type || 'In-House',
+      cycle_time_min: parseFloat(op.cycle_time_min) || Math.round(parseFloat(op.net_time || op.base_time || 0) * 60) || '',
+      setup_time_min: parseFloat(op.setup_time_min) || '', hourly_rate: parseFloat(op.hourly_rate) || '',
+      source_item: op.source_item || '',
+      // saved planned start / end ('YYYY-MM-DDTHH:MM'), empty when never saved
+      start_at: op.start_at || '', end_at: op.end_at || '',
+      // saved planned qty of this setup, empty = the plan qty
+      row_qty: parseFloat(op.planned_qty) > 0 ? String(parseFloat(op.planned_qty)) : ''
+    };
+    // initial: the values as opened, so "Add Setup" alone does not mark the operation as Edited
+    setOpEditor({ op_ref: op.op_ref, ...fields, initial: fields, extra_setups: [], extra_lots: [] });
+  };
+  // The main operation row (pencil on the operation header): the full form opens above the table with Setup 1 and
+  // every saved setup of that plan, all editable together. Saved setups keep their own row (updated, not added again);
+  // a setup removed in the form is removed on save. The setup rows themselves stay editable inline.
+  const startEditOperationGroup = (members) => {
+    const setupNo = (o) => Number((String(o.operation_name || '').match(SETUP_RE) || [])[1]) || 1;
+    const sorted = [...members].sort((a, b) => setupNo(a) - setupNo(b));
+    const head = sorted.find(isLotHead) || sorted[0];
+    if (!head?.op_ref) return;
+    startEditOperation(head);
+    setOpEditor((prev) => ({
+      ...prev,
+      full_form: true,
+      removed_setups: [],
+      extra_setups: sorted.filter((o) => o !== head).map((o) => ({
+        op_ref: o.op_ref,
+        override_id: o.plan_override_id,
+        setup_no: setupNo(o),
+        cycle_time_min: parseFloat(o.cycle_time_min) || '',
+        setup_time_min: parseFloat(o.setup_time_min) || '',
+        start_at: o.start_at || '',
+        end_at: o.end_at || ''
+      }))
+    }));
+    setTimeout(() => document.getElementById('cwo-op-editor')?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 0);
+  };
+
+  // Setups of one operation (same naming as Production Scheduling): "Milling" = Setup 1, then "Milling · Setup 2", "Milling · Setup 3" ...
+  const SETUP_RE = /\s*·\s*Setup\s+(\d+)\s*$/i;
+  const setupBaseName = (name) => String(name || '').replace(SETUP_RE, '').trim();
+  const nextSetupNo = (name) => {
+    const base = setupBaseName(name).toLowerCase();
+    let max = 1; // the operation without a number counts as Setup 1
+    (selectedPlanConfig?.operations || []).forEach((o) => {
+      if (setupBaseName(o.operation_name).toLowerCase() !== base) return;
+      const m = String(o.operation_name || '').match(SETUP_RE);
+      if (m) max = Math.max(max, Number(m[1]));
+    });
+    const own = String(name || '').match(SETUP_RE);
+    if (own) max = Math.max(max, Number(own[1]));
+    return max + 1;
+  };
+  // ── Planned qty of the setups (Configure Work Order) ──
+  const planTargetQty = () => parseFloat(selectedPlanConfig?.target_qty) || 1;
+  // saved planned qty of one plan operation (empty = the whole plan qty)
+  const opPlannedQty = (op) => {
+    const q = parseFloat(op.planned_qty);
+    return q > 0 ? Math.min(q, planTargetQty()) : planTargetQty();
+  };
+  const planOpGroupKey = (name, sourceItem) => `${setupBaseName(name).toLowerCase()}|${String(sourceItem || '')}`;
+  // The Planned Qty is one qty for the operation: every setup of it (Setup 1, 2, 3 …) works that same qty.
+  // Adding the same operation again is a new lot: its first row is saved under the plain operation name
+  // (setups as "<operation> · Setup N"), so the lots of an operation are its rows without "· Setup N".
+  const isLotHead = (o) => !SETUP_RE.test(String(o.operation_name || ''));
+  // qty already planned in the other lots of the same operation + item (the row being edited is left out)
+  const alreadyPlannedFor = (name, sourceItem, excludeRef) => (selectedPlanConfig?.operations || [])
+    .filter((o) => o.plan_added && isLotHead(o) && o.op_ref !== excludeRef && planOpGroupKey(o.operation_name, o.source_item) === planOpGroupKey(name, sourceItem))
+    .reduce((t, o) => t + opPlannedQty(o), 0);
+  // ── Plans (lots) of one operation: Plan 1, Plan 2 … each with its own Planned Qty and Start / End ──
+  // Plan number of every added row: the saved lot_no; rows saved before plans existed get it from their order
+  // (each plain-named row starts the next plan, its "· Setup N" rows follow it). Display / numbering only.
+  const planOpLots = () => {
+    const lots = new Map();
+    const maxOf = new Map();
+    (selectedPlanConfig?.operations || []).filter((o) => o.plan_added).forEach((o) => {
+      const k = planOpGroupKey(o.operation_name, o.source_item);
+      const cur = maxOf.get(k) || 0;
+      const lot = Number(o.lot_no) > 0 ? Number(o.lot_no) : (isLotHead(o) ? cur + 1 : Math.max(cur, 1));
+      lots.set(o.op_ref, lot);
+      maxOf.set(k, Math.max(cur, lot));
+    });
+    return { lotOf: (o) => lots.get(o.op_ref) || 1, maxLot: (name, item) => maxOf.get(planOpGroupKey(name, item)) || 0 };
+  };
+  // plan numbers used by the editor: Plan of the row being edited (a new operation = the next free number),
+  // then the numbers of the plans added in the form
+  const editorLotNos = (ed) => {
+    const { lotOf, maxLot } = planOpLots();
+    const next = maxLot(ed?.operation_name, ed?.source_item) + 1;
+    const editing = ed?.op_ref ? (selectedPlanConfig?.operations || []).find((o) => o.op_ref === ed.op_ref) : null;
+    const first = editing ? lotOf(editing) : next;
+    const startOthers = editing ? next : next + 1;
+    return { first, others: (ed?.extra_lots || []).map((_, j) => startOthers + j) };
+  };
+  const typedQty = (v) => { const q = parseFloat(v); return q > 0 ? q : 0; };
+  // qty still free for Plan 1 of the editor: plan qty − other saved plans − qty typed in the plans added in the form
+  // (a single "· Setup N" row opened with the pencil can take up to the plan qty)
+  const editorQtyCap = (ed) => {
+    if (!ed) return 0;
+    if (!isLotHead(ed)) return planTargetQty();
+    const lotsTyped = (ed.extra_lots || []).reduce((t, l) => t + typedQty(l.row_qty), 0);
+    return Math.max(planTargetQty() - alreadyPlannedFor(ed.operation_name, ed.source_item, ed.op_ref) - lotsTyped, 0);
+  };
+  // the qty every setup of Plan 1 uses: the Planned Qty typed (never above what is free), empty = all that is free
+  const editorQty = (ed) => {
+    const q = parseFloat(ed?.row_qty);
+    const cap = editorQtyCap(ed);
+    return q > 0 ? Math.min(q, cap) : cap;
+  };
+  // the same for plan j added in the form
+  const lotQtyCap = (ed, j) => {
+    if (!ed) return 0;
+    const others = (ed.extra_lots || []).reduce((t, l, k) => (k === j ? t : t + typedQty(l.row_qty)), 0);
+    return Math.max(planTargetQty() - alreadyPlannedFor(ed.operation_name, ed.source_item, ed.op_ref) - editorQty(ed) - others, 0);
+  };
+  const lotQty = (ed, j) => {
+    const q = parseFloat(ed?.extra_lots?.[j]?.row_qty);
+    const cap = lotQtyCap(ed, j);
+    return q > 0 ? Math.min(q, cap) : cap;
+  };
+  // qty of the operation not planned yet (all saved plans + the plans in the form)
+  const editorRemaining = (ed) => Math.max(
+    planTargetQty() - alreadyPlannedFor(ed?.operation_name, ed?.source_item, ed?.op_ref) - editorQty(ed)
+      - (ed?.extra_lots || []).reduce((t, _, j) => t + lotQty(ed, j), 0),
+    0
+  );
+  // the setups of Plan 1 (the operation + the setups added in the form), copied into a new plan
+  const editorSetupCopies = (ed) => [
+    { cycle_time_min: ed.cycle_time_min, setup_time_min: ed.setup_time_min },
+    ...(ed.extra_setups || []).map((s) => ({ cycle_time_min: s.cycle_time_min, setup_time_min: s.setup_time_min }))
+  ];
+  // "+ Add Plan": copies the operation and its setups; the qty starts as the qty still remaining and
+  // the start as "after the previous plan" (both can be changed)
+  const addPlanLot = () => setOpEditor((prev) => {
+    const fixed = { ...prev, row_qty: prev.row_qty || String(editorQty(prev) || '') };
+    const lotsFixed = (fixed.extra_lots || []).map((l, j) => ({ ...l, row_qty: l.row_qty || String(lotQty(fixed, j) || '') }));
+    const withNew = { ...fixed, extra_lots: [...lotsFixed, { row_qty: '', start_at: '', setups: editorSetupCopies(prev) }] };
+    const j = withNew.extra_lots.length - 1;
+    const cap = lotQtyCap(withNew, j);
+    withNew.extra_lots[j] = { ...withNew.extra_lots[j], row_qty: cap > 0 ? String(cap) : '' };
+    return withNew;
   });
+  const updatePlanLot = (j, patch) => setOpEditor((prev) => ({
+    ...prev,
+    extra_lots: prev.extra_lots.map((l, k) => (k === j ? { ...l, ...patch } : l))
+  }));
+  const updatePlanLotSetup = (j, i, patch) => setOpEditor((prev) => ({
+    ...prev,
+    extra_lots: prev.extra_lots.map((l, k) => (k === j ? { ...l, setups: l.setups.map((s, m) => (m === i ? { ...s, ...patch } : s)) } : l))
+  }));
+  const removePlanLot = (j) => setOpEditor((prev) => ({ ...prev, extra_lots: prev.extra_lots.filter((_, k) => k !== j) }));
+  // "Create Additional Plan" from the saved list (any time later): opens the same Add Operation form as a new plan of
+  // that operation — operation, process type, workstation, item and every setup (net / setup time) copied from its
+  // last plan, Planned Qty = the qty still remaining, Start = after the saved operations (all can be changed)
+  const startAdditionalPlan = (op) => {
+    const key = planOpGroupKey(op.operation_name, op.source_item);
+    const { lotOf } = planOpLots();
+    const members = (selectedPlanConfig?.operations || []).filter((o) => o.plan_added && planOpGroupKey(o.operation_name, o.source_item) === key);
+    if (!members.length) return;
+    const lastLot = Math.max(...members.map(lotOf));
+    const setupNo = (o) => Number((String(o.operation_name || '').match(SETUP_RE) || [])[1]) || 1;
+    const inLot = members.filter((o) => lotOf(o) === lastLot).sort((a, b) => setupNo(a) - setupNo(b));
+    const head = inLot.find(isLotHead) || inLot[0];
+    const base = setupBaseName(head.operation_name);
+    const remaining = planTargetQty() - alreadyPlannedFor(base, head.source_item, null);
+    if (remaining <= 0) { errorToast(`The full plan qty is already planned for ${base}`); return; }
+    setOpEditor({
+      op_ref: null,
+      operation_name: base,
+      workstation: head.workstation || '',
+      process_type: head.process_type || head.operation_type || 'In-House',
+      cycle_time_min: parseFloat(head.cycle_time_min) || '',
+      setup_time_min: parseFloat(head.setup_time_min) || '',
+      hourly_rate: parseFloat(head.hourly_rate) || '',
+      source_item: head.source_item || '',
+      row_qty: String(remaining),
+      extra_setups: inLot.filter((o) => o !== head).map((o) => ({
+        cycle_time_min: parseFloat(o.cycle_time_min) || '', setup_time_min: parseFloat(o.setup_time_min) || ''
+      })),
+      extra_lots: []
+    });
+    setTimeout(() => document.getElementById('cwo-op-editor')?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 0);
+  };
+  // qty of an operation not planned yet (all its saved plans), for the "Create Additional Plan" button
+  const opRemainingQty = (op) => Math.max(planTargetQty() - alreadyPlannedFor(op.operation_name, op.source_item, null), 0);
+  // qty planned in Configure Work Order (the lots of one operation add up; the most of any operation counts), 0 = none
+  const planPlannedTotal = () => {
+    const byOp = new Map();
+    (selectedPlanConfig?.operations || []).filter((o) => o.plan_added && isLotHead(o)).forEach((o) => {
+      const k = planOpGroupKey(o.operation_name, o.source_item);
+      byOp.set(k, (byOp.get(k) || 0) + opPlannedQty(o));
+    });
+    return Math.min(byOp.size ? Math.max(...byOp.values()) : 0, planTargetQty());
+  };
+  // qty already in work orders of the plan's item (read only, from Production Scheduling's plan jobs)
+  const planWoQty = () => {
+    const code = String(selectedPlanConfig?.item_code || '').trim().toLowerCase();
+    const wos = planSchedJobs.workOrders || [];
+    const mine = wos.filter((w) => code && String(w.itemCode || '').trim().toLowerCase() === code);
+    if (!mine.length) return wos.length ? planTargetQty() : 0;
+    return mine.reduce((t, w) => t + (Number(w.qty) || 0), 0);
+  };
+  // planned qty that has no work order yet (an additional plan made after the first work order)
+  const planPendingWoQty = () => (selectedPlanConfig?.wo_count > 0 ? Math.max(planPlannedTotal() - planWoQty(), 0) : 0);
+  // Start / End of every row of the plans added in the form ([plan][row] = { s, e }), saved with them
+  const editorLotTimesRef = useRef([]);
+  // a setup added to Plan 1 is added to every plan of the form too (all plans keep the same setups)
+  const addSetupRow = () => setOpEditor((prev) => ({
+    ...prev,
+    extra_setups: [...(prev.extra_setups || []), { cycle_time_min: prev.cycle_time_min, setup_time_min: prev.setup_time_min }],
+    extra_lots: (prev.extra_lots || []).map((l) => ({ ...l, setups: [...l.setups, { cycle_time_min: prev.cycle_time_min, setup_time_min: prev.setup_time_min }] }))
+  }));
+  const updateSetupRow = (i, patch) => setOpEditor((prev) => ({
+    ...prev,
+    extra_setups: prev.extra_setups.map((s, k) => (k === i ? { ...s, ...patch } : s))
+  }));
+  const removeSetupRow = (i) => setOpEditor((prev) => ({
+    ...prev,
+    // a saved setup removed in the full form is deleted when the form is saved
+    removed_setups: prev.extra_setups[i]?.override_id ? [...(prev.removed_setups || []), prev.extra_setups[i].override_id] : prev.removed_setups,
+    extra_setups: prev.extra_setups.filter((_, k) => k !== i),
+    extra_lots: (prev.extra_lots || []).map((l) => ({ ...l, setups: l.setups.filter((_, m) => m !== i + 1) }))
+  }));
 
   const saveOperation = async () => {
     if (!opEditor?.operation_name?.trim()) { errorToast('Enter the operation name'); return; }
+    // one Planned Qty for the operation and all its setups; saved with every row
+    const opQty = editorQty(opEditor);
+    if (!(opQty > 0)) { errorToast('No qty remaining for this operation — the plan qty is already planned'); return; }
+    const rowQtys = [opEditor.row_qty, ...(opEditor.extra_setups || [])].map(() => opQty);
+    const lotQtys = (opEditor.extra_lots || []).map((_, j) => lotQty(opEditor, j));
+    const emptyLot = lotQtys.findIndex((q) => !(q > 0));
+    if (emptyLot >= 0) { errorToast(`No qty remaining for plan ${emptyLot + 2} — lower the qty of the other plans or remove it`); return; }
+    const lotNos = editorLotNos(opEditor);
     try {
       setSavingOp(true);
       const token = localStorage.getItem('authToken');
-      const res = await fetch(`${API_BASE}/production-plans/${selectedPlanConfig.id}/operations`, {
-        method: 'PUT',
-        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(opEditor)
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || body.message || 'Failed to save operation');
-      successToast(opEditor.op_ref && !String(opEditor.op_ref).startsWith('ADD:') ? 'Operation updated for this plan' : 'Operation saved for this plan');
+      const { extra_setups: extras = [], extra_lots: lots = [], initial, full_form: fullForm, removed_setups: removedSetups = [], ...mainRaw } = opEditor;
+      // the Start / End shown in the form are saved with each row ('YYYY-MM-DDTHH:MM')
+      const times = editorTimesRef.current || [];
+      const p2 = (v) => String(v).padStart(2, '0');
+      const dtOut = (d) => (d instanceof Date && !Number.isNaN(d.getTime())
+        ? `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}T${p2(d.getHours())}:${p2(d.getMinutes())}`
+        : '');
+      // a new Plan 2, 3 … of an operation (also allowed after its work order exists)
+      const additionalPlan = !opEditor.op_ref && lotNos.first > 1;
+      const main = { ...mainRaw, start_at: dtOut(times[0]?.s), end_at: dtOut(times[0]?.e), planned_qty: rowQtys[0], lot_no: lotNos.first, additional_plan: additionalPlan };
+      const putOp = async (payload) => {
+        const r = await fetch(`${API_BASE}/production-plans/${selectedPlanConfig.id}/operations`, {
+          method: 'PUT',
+          headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const b = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(b.error || b.message || 'Failed to save operation');
+      };
+      // the operation itself: saved as before (skipped only when it was not changed and setups are being added)
+      const unchanged = initial && (extras.length > 0 || lots.length > 0) && Object.keys(initial).every((k) => String(initial[k] ?? '') === String(main[k] ?? ''));
+      if (!unchanged) await putOp(main);
+      // each new setup becomes its own operation of this plan: "<operation> · Setup N"
+      const base = setupBaseName(main.operation_name);
+      let no = nextSetupNo(main.operation_name);
+      const common = {
+        op_ref: null,
+        workstation: main.workstation, process_type: main.process_type, hourly_rate: main.hourly_rate,
+        source_item: main.source_item || planSourceItems()[0] || '',
+        additional_plan: additionalPlan
+      };
+      for (const [xi, s] of extras.entries()) {
+        await putOp({
+          ...common,
+          start_at: dtOut(times[xi + 1]?.s), end_at: dtOut(times[xi + 1]?.e),
+          planned_qty: rowQtys[xi + 1],
+          lot_no: lotNos.first,
+          // a saved setup opened in the full form keeps its row and its number; a new one gets the next number
+          ...(s.op_ref ? { op_ref: s.op_ref, operation_name: `${base} · Setup ${s.setup_no}` } : { operation_name: `${base} · Setup ${no++}` }),
+          cycle_time_min: s.cycle_time_min, setup_time_min: s.setup_time_min
+        });
+      }
+      // saved setups removed in the full form
+      for (const overrideId of removedSetups) {
+        const r = await fetch(`${API_BASE}/production-plans/${selectedPlanConfig.id}/operations/${overrideId}`, {
+          method: 'DELETE', headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.error || b.message || 'Failed to remove setup'); }
+      }
+      // each plan added in the form: its first row under the plain operation name, its setups as "<operation> · Setup N"
+      const lotTimes = editorLotTimesRef.current || [];
+      for (const [j, lot] of lots.entries()) {
+        for (const [i, s] of lot.setups.entries()) {
+          await putOp({
+            ...common,
+            start_at: dtOut(lotTimes[j]?.[i]?.s), end_at: dtOut(lotTimes[j]?.[i]?.e),
+            planned_qty: lotQtys[j],
+            lot_no: lotNos.others[j],
+            operation_name: i === 0 ? base : `${base} · Setup ${no++}`,
+            cycle_time_min: s.cycle_time_min, setup_time_min: s.setup_time_min
+          });
+        }
+      }
+      successToast(lots.length
+        ? `${lots.length + 1} plans saved for ${base}`
+        : fullForm
+          ? `${base} updated for this plan`
+        : extras.length
+          ? `${extras.length} setup${extras.length > 1 ? 's' : ''} added for ${base}`
+          : opEditor.op_ref && !String(opEditor.op_ref).startsWith('ADD:') ? 'Operation updated for this plan' : 'Operation saved for this plan');
       setOpEditor(null);
       await reloadPlanConfig();
     } catch (e) {
@@ -535,7 +891,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       });
       if (response.ok) {
         const data = await response.json();
-        setSelectedPlanConfig({ ...data, wo_count: currentWoCount });
+        setSelectedPlanConfig({ ...data, target_qty: data.saved_target_qty ?? data.target_qty, wo_count: currentWoCount });
         successToast('Operations & process routing refreshed from BOM!');
       } else {
         errorToast('Failed to refresh configuration');
@@ -548,11 +904,14 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
     }
   };
 
-  const handleCreateWorkOrders = async (planId) => {
+  // woQty: qty planned in Configure Work Order (empty = as before); additional: a work order for an additional plan
+  const handleCreateWorkOrders = async (planId, woQty = null, additional = false) => {
     try {
       const result = await Swal.fire({
-        title: 'Create Work Orders?',
-        text: "This will generate work orders for all assemblies and parts in this plan.",
+        title: additional ? `Create Work Order for ${woQty} qty?` : 'Create Work Orders?',
+        text: additional
+          ? `A new work order is created for the additional plan (${woQty} qty). The existing work orders are not changed.`
+          : "This will generate work orders for all assemblies and parts in this plan.",
         icon: 'question',
         showCancelButton: true,
         confirmButtonColor: '#4f46e5',
@@ -566,7 +925,10 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
         const token = localStorage.getItem('authToken');
         const response = await fetch(`${API_BASE}/work-orders/create-from-plan/${planId}`, {
           method: 'POST',
-          headers: { 'Authorization': `Bearer ${token}` }
+          headers: woQty
+            ? { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' }
+            : { 'Authorization': `Bearer ${token}` },
+          ...(woQty ? { body: JSON.stringify({ qty: woQty, additional }) } : {})
         });
 
         if (response.ok) {
@@ -1027,7 +1389,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
           remarks: data.remarks || '',
           namingSeries: data.naming_series || 'PP',
           operationalStatus: data.status,
-          targetQuantity: data.target_qty,
+          targetQuantity: data.saved_target_qty ?? data.target_qty,
           items: itemsWithBom,
           subAssemblies: data.subAssemblies,
           materials: enrichedMaterials,
@@ -1038,7 +1400,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
         setSelectedBomId(data.bom_no?.toString() || '');
 
         if (data.sales_order_id) {
-          fetchOrderDetails(data.sales_order_id, data.bom_no?.toString());
+          fetchOrderDetails(data.sales_order_id, data.bom_no?.toString(), true); // saved plan: keep its saved qty
         } else if (data.items && data.items.length > 0) {
           const boms = data.items.map(item => ({
             id: item.sales_order_item_id,
@@ -1139,7 +1501,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
           remarks: data.remarks || '',
           namingSeries: data.naming_series || 'PP',
           operationalStatus: data.status,
-          targetQuantity: data.target_qty,
+          targetQuantity: data.saved_target_qty ?? data.target_qty,
           items: itemsWithBom,
           subAssemblies: data.subAssemblies,
           materials: enrichedMaterials,
@@ -1149,7 +1511,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
         setSelectedOrderId(data.sales_order_id?.toString() || '');
         setSelectedBomId(data.bom_no?.toString() || '');
         if (data.sales_order_id) {
-          fetchOrderDetails(data.sales_order_id, data.bom_no?.toString());
+          fetchOrderDetails(data.sales_order_id, data.bom_no?.toString(), true); // saved plan: keep its saved qty
         }
         setIsViewing(false);
         setIsCreating(true);
@@ -1174,7 +1536,9 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
     navigate(`${deptPrefix}/production-plan/view/${id}`);
   };
 
-  const fetchOrderDetails = async (orderId, targetBomIdToSelect = null) => {
+  // keepSavedQty: a saved plan is being opened (view / edit) — its saved Target / Planned Qty is kept,
+  // the design order qty is only shown as Design Qty
+  const fetchOrderDetails = async (orderId, targetBomIdToSelect = null, keepSavedQty = false) => {
     try {
       const token = localStorage.getItem('authToken');
 
@@ -1282,9 +1646,12 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
               console.error('Error fetching BOM details:', error);
             }
 
-            setNewPlan(prev => ({
+            setNewPlan(prev => {
+              // a saved plan keeps the qty it was saved with; a new plan takes the design order qty
+              const savedQty = keepSavedQty ? (parseFloat(prev.targetQuantity) || designQty) : designQty;
+              return {
               ...prev,
-              targetQuantity: designQty,
+              targetQuantity: savedQty,
               items: [{
                 salesOrderId: itemInReady.sales_order_id,
                 salesOrderItemId: salesOrderItemId,
@@ -1292,7 +1659,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                 orderNo: orderNo,
                 itemCode: itemInReady.item_code,
                 description: itemInReady.description,
-                plannedQty: designQty,
+                plannedQty: savedQty,
                 totalQty: parseFloat(itemInReady.total_qty || itemInReady.quantity || 0),
                 designQty: designQty,
                 alreadyPlannedQty: parseFloat(itemInReady.already_planned_qty || 0),
@@ -1304,7 +1671,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                 components: bomDetails.components || [],
                 operations: bomDetails.operations || []
               }]
-            }));
+              };
+            });
           }
         } else if (filteredBoms.length === 1 && filteredBoms[0]) {
           const firstBom = filteredBoms[0];
@@ -4109,7 +4477,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
   }
 
   return (
-    <div className="space-y-2 animate-in fade-in duration-500 pb-10">
+    // While Configure Work Order is open it is the page: the plan list is hidden (pop-ups, which are "fixed", still show)
+    <div className={`space-y-2 animate-in fade-in duration-500 pb-10 ${configModalOpen ? '[&>*:not(.cwo-page):not(.fixed)]:hidden' : ''}`}>
       {/* Header Section */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -4937,11 +5306,11 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
 
 
 
-      {/* Configure Work Order Modal */}
-      <Modal
-        isOpen={configModalOpen}
-        onClose={() => !initiatingProduction && setConfigModalOpen(false)}
-        title={
+      {/* Configure Work Order — shown as a page inside the app (menu bar and header stay visible); the plan list is hidden meanwhile */}
+      {configModalOpen && (
+      <div className="cwo-page bg-white rounded-lg border border-slate-200">
+        <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-slate-100 bg-white/95 p-2">
+          <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between w-full pr-6">
             <div className="flex items-center gap-2">
               <div className="w-8 h-8 bg-indigo-50 text-indigo-600 rounded flex items-center justify-center">
@@ -4965,31 +5334,49 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
               <span>Refresh Operations</span>
             </button>
           </div>
-        }
-        size="5xl"
-      >
+          </div>
+          <button type="button" onClick={() => !initiatingProduction && setConfigModalOpen(false)} className="p-2 rounded text-slate-600 hover:bg-slate-100" title="Close">
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+        <div className="p-2">
         <div className="space-y-6">
           {/* Header Info Cards */}
-          <div className="grid grid-cols-4 gap-4">
-            <div className="p-3 bg-slate-50/50 rounded-xl border border-slate-100">
-              <label className="text-xs text-slate-400    block mb-1">Item Code</label>
-              <div className="text-sm  text-slate-800 truncate">{selectedPlanConfig?.item_code || '---'}</div>
-            </div>
-            <div className="p-3 bg-slate-50/50 rounded-xl border border-slate-100">
-              <label className="text-xs text-slate-400    block mb-1">BOM Reference</label>
-              <div className="text-sm  text-slate-800 truncate">{selectedPlanConfig?.bom_no || '---'}</div>
-            </div>
-            <div className="p-3 bg-slate-50/50 rounded-xl border border-slate-100">
-              <label className="text-xs text-slate-400    block mb-1">Target Qty</label>
-              <div className="text-sm  text-slate-800">{selectedPlanConfig?.target_qty || 0} Units</div>
-            </div>
-            <div className="p-3 bg-slate-50/50 rounded-xl border border-slate-100">
-              <label className="text-xs text-slate-400    block mb-1">Priority</label>
-              <div className="flex items-center gap-1.5">
-                <div className="w-1.5 h-1.5 bg-amber-500 " />
-                <span className="text-xs  text-amber-600 ">Medium</span>
-              </div>
-            </div>
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-lg border border-slate-100 bg-slate-50/60 px-3 py-2 text-xs">
+            <span className="text-slate-400">Item Code <b className="ml-1 text-slate-800">{selectedPlanConfig?.item_code || '---'}</b></span>
+            <span className="text-slate-400">BOM Reference <b className="ml-1 text-slate-800">{selectedPlanConfig?.bom_no || '---'}</b></span>
+            <span className="text-slate-400">Target Qty <b className="ml-1 text-slate-800">{selectedPlanConfig?.target_qty || 0} Units</b></span>
+            {(() => {
+              // Qty scheduled / finished in Production Scheduling (read only). Jobs are grouped by operation:
+              // Planned = the most qty scheduled for any one operation, Done = the qty finished in every operation.
+              const target = parseFloat(selectedPlanConfig?.target_qty) || 0;
+              const byOp = new Map();
+              (planSchedJobs.jobs || []).forEach((j) => {
+                const k = setupBaseName(j.operation).toLowerCase();
+                if (!k || k === 'shipment') return;
+                const g = byOp.get(k) || { done: 0 };
+                if (String(j.status || '').toUpperCase() === 'DONE') g.done += Number(j.qty) || 0;
+                byOp.set(k, g);
+              });
+              const groups = [...byOp.values()];
+              const done = groups.length ? Math.min(...groups.map((g) => g.done)) : 0;
+              // Planned = qty planned in Configure Work Order: the lots of one operation add up (its setups share the lot's qty),
+              // the most of any operation counts
+              const plannedByOp = new Map();
+              (selectedPlanConfig?.operations || []).filter((o) => o.plan_added && isLotHead(o)).forEach((o) => {
+                const k = planOpGroupKey(o.operation_name, o.source_item);
+                plannedByOp.set(k, (plannedByOp.get(k) || 0) + opPlannedQty(o));
+              });
+              const planned = Math.min(plannedByOp.size ? Math.max(...plannedByOp.values()) : 0, target);
+              return (
+                <>
+                  <span className="text-slate-400">Planned Qty <b className="ml-1 text-indigo-600">{planned} / {target}</b></span>
+                  <span className="text-slate-400">Remaining Qty <b className="ml-1 text-amber-600">{Math.max(target - planned, 0)}</b></span>
+                  <span className="text-slate-400">Done Qty <b className="ml-1 text-emerald-600">{done} / {target}</b></span>
+                </>
+              );
+            })()}
+            <span className="text-slate-400 inline-flex items-center gap-1.5">Priority<span className="w-1.5 h-1.5 bg-amber-500" /><b className="text-amber-600">Medium</b></span>
           </div>
 
           {/* Configuration Tabs */}
@@ -4999,7 +5386,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                 onClick={() => setActiveConfigTab('ops')}
                 className={`pb-3 text-xs    transition-all relative ${activeConfigTab === 'ops' ? 'text-indigo-600' : 'text-slate-400 hover:text-slate-600'}`}
               >
-                Operational Sequence ({selectedPlanConfig?.operations?.length || 0})
+                {/* count of the operations shown in the list (added on this page; its setups and plans count once; BOM operations are hidden) */}
+                Operational Sequence ({new Set((selectedPlanConfig?.operations || []).filter((o) => o.plan_added).map((o) => planOpGroupKey(o.operation_name, o.source_item))).size})
                 {activeConfigTab === 'ops' && <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-indigo-600 " />}
               </button>
               <button
@@ -5011,7 +5399,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
               </button>
             </div>
 
-            <div className="min-h-[300px] max-h-[450px] overflow-y-auto custom-scrollbar">
+            <div className="min-h-[300px]">
               {activeConfigTab === 'ops' ? (
                 <>
                 {selectedPlanConfig?.wo_count === 0 && (
@@ -5027,13 +5415,116 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                     </button>
                   </div>
                 )}
+                <div className="flex flex-wrap items-center gap-2 mb-2 text-[11px] text-slate-500">
+                  <span className="font-medium text-slate-600">Start date &amp; time</span>
+                  <input
+                    type="datetime-local"
+                    value={opStartAt || (() => {
+                      const sd = selectedPlanConfig?.start_date ? new Date(selectedPlanConfig.start_date) : new Date();
+                      const d = Number.isNaN(sd.getTime()) ? new Date() : sd;
+                      d.setHours(8, 0, 0, 0);
+                      const p = (v) => String(v).padStart(2, '0');
+                      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+                    })()}
+                    onChange={(e) => setOpStartAt(e.target.value)}
+                    className="p-1 border border-slate-200 rounded text-xs bg-white"
+                  />
+                  <span className="text-slate-400">Operations run one after another — each Start / End comes from its execution time.</span>
+                </div>
                 {(() => {
+                  // Workstation and Rate/Hr are hidden on this screen (display only — their values are still
+                  // filled from the Operation Master and saved as before). Set to true to show them again.
+                  const SHOW_WS_RATE = false;
+                  const colCount = SHOW_WS_RATE ? 10 : 8;
+                  // Execution time = (unit qty × net time) + (unit qty × setup time)
+                  const planQty = parseFloat(selectedPlanConfig?.target_qty) || 1;
+                  const netMinOf = (op) => parseFloat(op.cycle_time_min) || (parseFloat(op.net_time || op.base_time || 0) * 60);
+                  // a setup's own planned qty (saved in Configure Work Order) replaces the plan qty
+                  const opQtyOf = (op) => { const q = parseFloat(op.planned_qty); return q > 0 ? Math.min(q, planQty) : planQty; };
+                  const execMinOf = (op) => netMinOf(op) * opQtyOf(op) + (parseFloat(op.setup_time_min) || 0) * opQtyOf(op);
+                  const setupNoOf = (op) => Number((String(op.operation_name || '').match(SETUP_RE) || [])[1]) || 1;
+                  // Setups of one operation ("WELDING", "WELDING · Setup 2" ...) are shown together:
+                  // the operation once (header with the total), then each setup under it. Display only.
+                  const opDisplayRows = (() => {
+                    // only the operations added manually on this page are shown; operations fetched from the BOM are hidden (display only)
+                    const ops = (selectedPlanConfig?.operations || []).filter((op) => op.plan_added || String(op.operation_name || '').trim().toLowerCase() === 'shipment');
+                    const keyOf = (op) => `${setupBaseName(op.operation_name).toLowerCase()}|${op.source_item || op.itemCode || ''}`;
+                    const groups = new Map();
+                    ops.forEach((op) => {
+                      const k = keyOf(op);
+                      if (!groups.has(k)) groups.set(k, []);
+                      groups.get(k).push(op);
+                    });
+                    const out = [];
+                    const done = new Set();
+                    const { lotOf } = planOpLots();
+                    ops.forEach((op) => {
+                      const k = keyOf(op);
+                      if (done.has(k)) return;
+                      done.add(k);
+                      const members = groups.get(k);
+                      // Plan 1, Plan 2 … of the same operation are shown one under the other, each with its own setups
+                      const lotNos = [...new Set(members.filter((m) => m.plan_added).map((m) => lotOf(m)))].sort((a, b) => a - b);
+                      if (lotNos.length > 1) {
+                        const base = setupBaseName(op.operation_name);
+                        lotNos.forEach((lot) => {
+                          const inLot = members.filter((m) => m.plan_added && lotOf(m) === lot).sort((a, b) => setupNoOf(a) - setupNoOf(b));
+                          out.push({ header: true, lot, base, first: inLot[0], members: inLot });
+                          inLot.forEach((m, i) => out.push({ op: m, sub: true, no: i + 1, last: i === inLot.length - 1 }));
+                        });
+                        return;
+                      }
+                      if (members.length === 1 && !SETUP_RE.test(op.operation_name || '')) { out.push({ op, sub: false }); return; }
+                      const sorted = [...members].sort((a, b) => setupNoOf(a) - setupNoOf(b));
+                      out.push({ header: true, base: setupBaseName(op.operation_name), first: sorted[0], members: sorted });
+                      // numbered by position (two plain "WELDING" rows become S1 and S2, never two S1)
+                      sorted.forEach((m, i) => out.push({ op: m, sub: true, no: i + 1, last: i === sorted.length - 1 }));
+                    });
+                    return out;
+                  })();
+                  // Start / End of every operation from its execution time: they run one after another
+                  // (each starts when the previous one ends), from the start date-time above the table.
+                  const pad2 = (v) => String(v).padStart(2, '0');
+                  const toLocalInput = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+                  const planStartDefault = (() => {
+                    const sd = selectedPlanConfig?.start_date ? new Date(selectedPlanConfig.start_date) : new Date();
+                    const d = Number.isNaN(sd.getTime()) ? new Date() : sd;
+                    d.setHours(8, 0, 0, 0);
+                    return toLocalInput(d);
+                  })();
+                  const startInput = opStartAt || planStartDefault;
+                  const timeline = new Map(); // op -> { s, e } (Date)
+                  {
+                    let cur = new Date(startInput);
+                    if (Number.isNaN(cur.getTime())) cur = new Date();
+                    opDisplayRows.forEach((r) => {
+                      if (r.header) return;
+                      // saved Start / End (from the operation form) are shown as saved; otherwise one after another
+                      const savedS = r.op.start_at ? new Date(r.op.start_at) : null;
+                      const savedE = r.op.end_at ? new Date(r.op.end_at) : null;
+                      const s = savedS && !Number.isNaN(savedS.getTime()) ? savedS : new Date(cur);
+                      const e = savedE && !Number.isNaN(savedE.getTime()) && savedE > s
+                        ? savedE
+                        : new Date(s.getTime() + Math.round(execMinOf(r.op)) * 60000);
+                      timeline.set(r.op, { s, e });
+                      cur = e;
+                    });
+                  }
+                  const fmtDate = (d) => d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+                  const fmtTime = (d) => d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+                  const dtCell = (d, cls = '') => (
+                    <td className={`py-3 px-2 text-right whitespace-nowrap ${cls}`}>
+                      {d ? (<><div className="text-slate-700">{fmtTime(d)}</div><div className="text-[10px] text-slate-400">{fmtDate(d)}</div></>) : '—'}
+                    </td>
+                  );
                   // Inline editor (add / edit) — shared datalists for operation names and workstations
                   const editorRow = opEditor && (
                     <tr className="bg-indigo-50/50">
-                      <td colSpan="7" className="p-2">
-                        <div className="grid grid-cols-2 md:grid-cols-7 gap-2 items-end">
-                          <div className="md:col-span-2">
+                      <td colSpan={colCount} className="p-2">
+                        <div className="space-y-2">
+                        {/* 1. Operation details */}
+                        <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
+                          <div className="md:col-span-4">
                             <label className="text-[10px] text-slate-500">Operation * <span className="text-slate-400">(Operation Master)</span></label>
                             <select
                               value={opEditor.operation_name}
@@ -5070,7 +5561,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                                 ))}
                             </select>
                           </div>
-                          <div>
+                          <div className={SHOW_WS_RATE ? '' : 'hidden'}>
                             <label className="text-[10px] text-slate-500">Workstation</label>
                             {/* Filter workstations by selected operation using keyword match */}
                             {(() => {
@@ -5113,7 +5604,28 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                               );
                             })()}
                           </div>
-                          <div>
+                          <div className="md:col-span-2">
+                            <label className="text-[10px] text-slate-500">Planned Qty <span className={editorQtyCap(opEditor) > 0 ? 'text-slate-400' : 'text-rose-500'}>(remaining {editorQtyCap(opEditor)})</span></label>
+                            {/* one qty for the operation: every setup below works this qty. Empty = all the remaining qty */}
+                            {(() => {
+                              const maxQ = editorQtyCap(opEditor);
+                              return (
+                                <input type="number" min="1" max={maxQ} step="1" placeholder={String(maxQ)} value={opEditor.row_qty ?? ''}
+                                  onChange={(e) => {
+                                    const v = e.target.value;
+                                    // a new qty puts every End back to automatic (Start + Execution Time)
+                                    setOpEditor(prev => ({
+                                      ...prev,
+                                      row_qty: v === '' ? '' : String(Math.min(maxQ, Math.max(0, parseFloat(v) || 0))),
+                                      end_at: '',
+                                      extra_setups: (prev.extra_setups || []).map(x => ({ ...x, end_at: '' }))
+                                    }));
+                                  }}
+                                  className="w-full p-1.5 border border-slate-200 rounded text-xs bg-white" />
+                              );
+                            })()}
+                          </div>
+                          <div className="md:col-span-3">
                             <label className="text-[10px] text-slate-500">Process Type</label>
                             <select value={opEditor.process_type} onChange={(e) => setOpEditor(prev => ({ ...prev, process_type: e.target.value }))}
                               className="w-full p-1.5 border border-slate-200 rounded text-xs bg-white">
@@ -5121,65 +5633,480 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                               <option value="Sub-Contract">Sub-Contract</option>
                             </select>
                           </div>
-                          <div>
-                            <label className="text-[10px] text-slate-500">Net Time (min/unit)</label>
-                            <input type="number" min="0" step="0.1" value={opEditor.cycle_time_min} onChange={(e) => setOpEditor(prev => ({ ...prev, cycle_time_min: e.target.value }))}
-                              className="w-full p-1.5 border border-slate-200 rounded text-xs bg-white text-right" />
-                          </div>
-                          <div>
-                            <label className="text-[10px] text-slate-500">Setup (min)</label>
-                            <input type="number" min="0" step="0.1" value={opEditor.setup_time_min} onChange={(e) => setOpEditor(prev => ({ ...prev, setup_time_min: e.target.value }))}
-                              className="w-full p-1.5 border border-slate-200 rounded text-xs bg-white text-right" />
-                          </div>
-                          <div>
+                          <div className={SHOW_WS_RATE ? '' : 'hidden'}>
                             <label className="text-[10px] text-slate-500">Rate/Hr (₹)</label>
                             <input type="number" min="0" step="0.01" value={opEditor.hourly_rate} onChange={(e) => setOpEditor(prev => ({ ...prev, hourly_rate: e.target.value }))}
                               className="w-full p-1.5 border border-slate-200 rounded text-xs bg-white text-right" />
                           </div>
                           {!opEditor.op_ref || String(opEditor.op_ref).startsWith('ADD:') ? (
-                            <div className="md:col-span-2">
+                            <div className="md:col-span-3">
                               <label className="text-[10px] text-slate-500">For item</label>
                               <select value={opEditor.source_item} onChange={(e) => setOpEditor(prev => ({ ...prev, source_item: e.target.value }))}
                                 className="w-full p-1.5 border border-slate-200 rounded text-xs bg-white">
-                                {planSourceItems().map(s => <option key={s} value={s}>{s}</option>)}
+                                {planSourceItems().map(s => {
+                                  // part code with its name (the saved value stays the code)
+                                  const nm = selectedPlanConfig?.item_names?.[String(s).trim()];
+                                  return <option key={s} value={s}>{nm && nm !== s ? `${s} — ${nm}` : s}</option>;
+                                })}
                               </select>
                             </div>
-                          ) : <div className="md:col-span-2" />}
-                          <div className="md:col-span-5 flex justify-end gap-2">
+                          ) : null}
+                        </div>
+
+                        {/* 2. Setups: Setup 1 = the operation itself; Setup 2, 3 ... are saved as "<operation> · Setup N" */}
+                        {(() => {
+                          const base = setupBaseName(opEditor.operation_name);
+                          const firstNo = nextSetupNo(opEditor.operation_name);
+                          const setupRows = [
+                            {
+                              key: 'main',
+                              idx: 0,
+                              label: SETUP_RE.test(opEditor.operation_name) ? opEditor.operation_name : base ? `${base} · Setup 1` : 'Setup 1',
+                              tag: (String(opEditor.operation_name || '').match(SETUP_RE) || [])[1] || '1',
+                              qtyVal: opEditor.row_qty,
+                              onQty: (v) => setOpEditor(prev => ({ ...prev, row_qty: v, end_at: '' })),
+                              cycle: opEditor.cycle_time_min,
+                              setup: opEditor.setup_time_min,
+                              onCycle: (v) => setOpEditor(prev => ({ ...prev, cycle_time_min: v })),
+                              onSetup: (v) => setOpEditor(prev => ({ ...prev, setup_time_min: v })),
+                              startAt: opEditor.start_at || '',
+                              // a new Start puts the End back to automatic (Start + Execution Time)
+                              onStart: (v) => setOpEditor(prev => ({ ...prev, start_at: v, end_at: '' })),
+                              endAt: opEditor.end_at || '',
+                              onEnd: (v) => setOpEditor(prev => ({ ...prev, end_at: v })),
+                              onRemove: null
+                            },
+                            ...(opEditor.extra_setups || []).map((s, i) => ({
+                              key: `x${i}`,
+                              idx: i + 1,
+                              // a new plan numbers its own setups S1, S2 …; an opened row keeps the operation's numbering
+                              // a saved setup (full form) shows its own number; new setups continue after the saved ones
+                              label: `${base || 'Operation'} · Setup ${s.setup_no || (opEditor.op_ref ? firstNo + (opEditor.extra_setups || []).slice(0, i).filter((x) => !x.setup_no).length : i + 2)}`,
+                              tag: String(s.setup_no || (opEditor.op_ref ? firstNo + (opEditor.extra_setups || []).slice(0, i).filter((x) => !x.setup_no).length : i + 2)),
+                              qtyVal: s.row_qty,
+                              onQty: (v) => updateSetupRow(i, { row_qty: v, end_at: '' }),
+                              cycle: s.cycle_time_min,
+                              setup: s.setup_time_min,
+                              onCycle: (v) => updateSetupRow(i, { cycle_time_min: v }),
+                              onSetup: (v) => updateSetupRow(i, { setup_time_min: v }),
+                              startAt: s.start_at || '',
+                              onStart: (v) => updateSetupRow(i, { start_at: v, end_at: '' }),
+                              endAt: s.end_at || '',
+                              onEnd: (v) => updateSetupRow(i, { end_at: v }),
+                              onRemove: () => removeSetupRow(i)
+                            }))
+                          ];
+                          const numCls = 'w-14 h-7 px-1 border border-slate-200 rounded text-xs bg-white text-right';
+                          // a real table: the header and every row share the same column widths (compact, no side scroll)
+                          // value columns are only as wide as their fields (w-px); the Setup name column takes the spare width,
+                          // so every gap between columns is the same
+                          const th = 'px-1.5 py-1.5 text-[10px] font-medium text-slate-500 whitespace-nowrap w-px';
+                          const td = 'px-1.5 py-1.5 align-middle';
+                          // Execution time of a setup = (unit qty × net time) + (unit qty × setup time)
+                          const qty = parseFloat(selectedPlanConfig?.target_qty) || 1;
+                          const n = (v) => parseFloat(v) || 0;
+                          const fmt = (v) => String(Math.round(v * 100) / 100);
+                          // every setup of a plan works that plan's one Planned Qty
+                          const execWith = (q, r) => q * n(r.cycle) + q * n(r.setup);
+                          const plan1Qty = editorQty(opEditor);
+                          const execOf = (r) => execWith(plan1Qty, r);
+                          // Start / End of each setup: Setup 1 starts where this operation sits in the plan
+                          // (a new operation: after the last one), the next setups follow one after another
+                          const editedOp = opEditor.op_ref ? (selectedPlanConfig?.operations || []).find((o) => o.op_ref === opEditor.op_ref) : null;
+                          let edCur = editedOp && timeline.get(editedOp)
+                            ? new Date(timeline.get(editedOp).s)
+                            : (() => {
+                                const ends = [...timeline.values()].map((x) => x.e.getTime());
+                                const st = new Date(startInput);
+                                return ends.length ? new Date(Math.max(...ends)) : (Number.isNaN(st.getTime()) ? new Date() : st);
+                              })();
+                          // Start / End of the rows of one plan: a Start typed in a row is used as is, otherwise the row
+                          // starts when the previous one ends; an End typed is used when it is after the Start,
+                          // otherwise End = Start + Execution Time
+                          const timesFor = (rows, q, from) => {
+                            let cur = new Date(from);
+                            return rows.map((r) => {
+                              const typed = r.startAt ? new Date(r.startAt) : null;
+                              const s = typed && !Number.isNaN(typed.getTime()) ? typed : new Date(cur);
+                              const typedEnd = r.endAt ? new Date(r.endAt) : null;
+                              const e = typedEnd && !Number.isNaN(typedEnd.getTime()) && typedEnd > s
+                                ? typedEnd
+                                : new Date(s.getTime() + Math.round(execWith(q, r)) * 60000);
+                              cur = e;
+                              return { s, e };
+                            });
+                          };
+                          const rowTimes = timesFor(setupRows, plan1Qty, edCur);
+                          editorTimesRef.current = rowTimes; // saved with the rows on "Save Operation"
+                          // Plans added in the form (Plan 2, 3 …): the same setups (copied), each plan with its own qty;
+                          // it starts when the previous plan ends unless a Start is typed in its rows
+                          const lotNos = editorLotNos(opEditor);
+                          const lotList = opEditor.extra_lots || [];
+                          const lotRowsOf = (lot, j) => lot.setups.map((s, i) => ({
+                            key: `l${j}s${i}`,
+                            label: `${base || 'Operation'} · Setup ${i + 1}`,
+                            tag: String(i + 1),
+                            cycle: s.cycle_time_min,
+                            setup: s.setup_time_min,
+                            onCycle: (v) => updatePlanLotSetup(j, i, { cycle_time_min: v }),
+                            onSetup: (v) => updatePlanLotSetup(j, i, { setup_time_min: v }),
+                            // the plan's Start (lot.start_at, older forms) counts as the Start of its first setup
+                            startAt: s.start_at || (i === 0 ? lot.start_at || '' : ''),
+                            onStart: (v) => updatePlanLotSetup(j, i, { start_at: v, end_at: '' }),
+                            endAt: s.end_at || '',
+                            onEnd: (v) => updatePlanLotSetup(j, i, { end_at: v }),
+                            onRemove: null
+                          }));
+                          let lotCur = rowTimes.length ? new Date(rowTimes[rowTimes.length - 1].e) : new Date(edCur);
+                          const lotRowsList = lotList.map((lot, j) => lotRowsOf(lot, j));
+                          const lotTimes = lotRowsList.map((rows, j) => {
+                            const t = timesFor(rows, lotQty(opEditor, j), lotCur);
+                            if (t.length) lotCur = new Date(t[t.length - 1].e);
+                            return t;
+                          });
+                          editorLotTimesRef.current = lotTimes; // saved with the plans on "Save Operation"
+                          const dt2 = (d) => (
+                            <span className="text-right leading-tight">
+                              <span className="block text-xs text-slate-700">{fmtTime(d)}</span>
+                              <span className="block text-[10px] text-slate-400">{fmtDate(d)}</span>
+                            </span>
+                          );
+                          // The full setup table of one plan (the same for Plan 1 and every plan added in the form):
+                          // Net Time, Setup, Execution Time, Start time and End time of each setup, then the total
+                          const renderSetupTable = (rows, times, q) => {
+                            const total = rows.reduce((t, r) => t + execWith(q, r), 0);
+                            return (
+                              <table className="w-full text-xs">
+                                <thead className="bg-indigo-50/60 border-b border-indigo-50">
+                                  <tr>
+                                    <th className={`${th.replace(' w-px', '')} text-left pl-2`}>Setup ({rows.length})</th>
+                                    <th className={`${th} text-right`}>Net Time<br />(min/unit)</th>
+                                    <th className={`${th} text-right`}>Setup<br />(min)</th>
+                                    <th className={`${th} text-right text-indigo-600`}>Exec. Time<br /><span className="font-normal text-slate-400">(qty {fmt(q)} × time)</span></th>
+                                    <th className={`${th} text-left`}>Start time</th>
+                                    <th className={`${th} text-left`}>End time</th>
+                                    <th className={`${th} min-w-[2rem]`} />
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-50">
+                                  {rows.map((r, ri) => (
+                                    <tr key={r.key}>
+                                      <td className={`${td} pl-2`}>
+                                        <span className="flex items-center gap-1.5">
+                                          <span className="shrink-0 w-6 h-5 flex items-center justify-center rounded bg-indigo-100 text-[10px] font-bold text-indigo-700">S{r.tag}</span>
+                                          {/* full name, wraps onto two lines when the space is small */}
+                                          <span className="text-[11px] font-medium leading-tight text-slate-700" title={r.label}>{r.label}</span>
+                                        </span>
+                                      </td>
+                                      <td className={`${td} text-right`}>
+                                        <input type="number" min="0" step="0.1" placeholder="0" value={r.cycle} onChange={(e) => r.onCycle(e.target.value)} className={numCls} />
+                                      </td>
+                                      <td className={`${td} text-right`}>
+                                        <input type="number" min="0" step="0.1" placeholder="0" value={r.setup} onChange={(e) => r.onSetup(e.target.value)} className={numCls} />
+                                      </td>
+                                      <td className={`${td} text-right whitespace-nowrap text-xs font-semibold text-indigo-600`}>{fmt(execWith(q, r))} min</td>
+                                      {/* Start time: date + 12-hour time (hour, minutes, AM/PM) */}
+                                      <td className={`${td} whitespace-nowrap`}>
+                                        <span className="inline-flex items-center rounded-md border border-blue-300 bg-blue-50 px-1 py-0.5" title="Start date and time">
+                                          <PlanDateTime12 value={r.startAt || toLocalInput(times[ri].s)} onChange={r.onStart} />
+                                        </span>
+                                      </td>
+                                      {/* End time: Start + Execution Time by default, can be changed */}
+                                      <td className={`${td} whitespace-nowrap`}>
+                                        <span className="inline-flex items-center rounded-md border border-blue-300 bg-blue-50 px-1 py-0.5" title="End date and time">
+                                          <PlanDateTime12 value={toLocalInput(times[ri].e)} onChange={r.onEnd} />
+                                        </span>
+                                        {r.endAt && (
+                                          <button type="button" onClick={() => r.onEnd('')} className="ml-1.5 text-[10px] text-indigo-600 hover:underline" title="Back to Start + Execution Time">Auto</button>
+                                        )}
+                                      </td>
+                                      <td className={`${td} text-center`}>
+                                        {r.onRemove && (
+                                          <button type="button" onClick={r.onRemove} className="p-1.5 text-rose-500 hover:bg-rose-50 rounded" title="Remove this setup (from every plan)">
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                                {rows.length > 0 && (
+                                  <tfoot className="border-t border-indigo-50 bg-indigo-50/40">
+                                    <tr>
+                                      <td className={`${td} text-[11px] font-medium text-slate-600`} colSpan={3}>Total ({rows.length} setup{rows.length === 1 ? '' : 's'})</td>
+                                      <td className={`${td} text-right whitespace-nowrap text-xs font-bold text-indigo-700`}>{fmt(total)} min</td>
+                                      <td className={`${td} whitespace-nowrap text-xs font-semibold text-slate-700`}>{fmtDate(times[0].s)}, {fmtTime(times[0].s)}</td>
+                                      <td className={`${td} whitespace-nowrap text-xs font-bold text-indigo-800`}>{fmtDate(times[times.length - 1].e)}, {fmtTime(times[times.length - 1].e)}</td>
+                                      <td className={td} />
+                                    </tr>
+                                    <tr>
+                                      <td className="px-2 pb-1.5 text-[11px] text-slate-600" colSpan={7}>
+                                        ℹ Starts <b>{fmtDate(times[0].s)}, {fmtTime(times[0].s)}</b> + {fmt(Math.round((times[times.length - 1].e - times[0].s) / 60000))} min = ends <b>{fmtDate(times[times.length - 1].e)}, {fmtTime(times[times.length - 1].e)}</b>
+                                      </td>
+                                    </tr>
+                                  </tfoot>
+                                )}
+                              </table>
+                            );
+                          };
+                          // "Plan N" bar above a plan's table (shown once the operation has more than one plan)
+                          const showPlanBars = lotList.length > 0 || lotNos.first > 1;
+                          return (
+                            <div className="space-y-2">
+                            <div className="rounded border border-indigo-100 bg-white">
+                              {showPlanBars && (
+                                <div className="flex flex-wrap items-center gap-3 px-2 py-1.5 bg-indigo-50 border-b border-indigo-100">
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-bold">Plan {lotNos.first}</span>
+                                  <span className="text-[11px] text-slate-600">Planned Qty <b className="text-indigo-700">{fmt(plan1Qty)}</b> <span className="text-slate-400">(set above)</span></span>
+                                </div>
+                              )}
+                              {renderSetupTable(setupRows, rowTimes, plan1Qty)}
+                            </div>
+                            {/* Plans added in the form: same operation and setups (copied, can be changed), own Planned Qty and Start / End */}
+                            {lotList.map((lot, j) => {
+                              const lq = lotQty(opEditor, j);
+                              const cap = lotQtyCap(opEditor, j);
+                              return (
+                                <div key={`lot${j}`} className="rounded border border-sky-200 bg-white">
+                                  <div className="flex flex-wrap items-center gap-3 px-2 py-1.5 bg-sky-50 border-b border-sky-100">
+                                    <span className="px-1.5 py-0.5 rounded bg-sky-600 text-white text-[10px] font-bold">Plan {lotNos.others[j]}</span>
+                                    <label className="flex items-center gap-1 text-[10px] text-slate-500">
+                                      Planned Qty <span className={cap > 0 ? 'text-slate-400' : 'text-rose-500'}>(remaining {fmt(cap)})</span>
+                                      <input type="number" min="1" max={cap} step="1" placeholder={fmt(cap)} value={lot.row_qty ?? ''}
+                                        onChange={(e) => {
+                                          const v = e.target.value;
+                                          // a new qty puts the End times of this plan back to automatic
+                                          updatePlanLot(j, {
+                                            row_qty: v === '' ? '' : String(Math.min(cap, Math.max(0, parseFloat(v) || 0))),
+                                            setups: lot.setups.map((s) => ({ ...s, end_at: '' }))
+                                          });
+                                        }}
+                                        className="w-16 h-7 px-1 border border-slate-200 rounded text-xs bg-white text-right" />
+                                    </label>
+                                    <span className="text-[11px] text-slate-500">Process: <b className="text-slate-700">{opEditor.process_type || 'In-House'}</b></span>
+                                    <span className="text-[11px] text-slate-500">For item: <b className="text-slate-700">{opEditor.source_item || '—'}</b></span>
+                                    <button type="button" onClick={() => removePlanLot(j)} className="ml-auto p-1.5 text-rose-500 hover:bg-rose-50 rounded" title="Remove this plan">
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                  {renderSetupTable(lotRowsList[j], lotTimes[j] || [], lq)}
+                                </div>
+                              );
+                            })}
+                            </div>
+                          );
+                        })()}
+
+                        {/* 3. Actions */}
+                        <div className="flex items-center justify-between gap-2">
+                          <button type="button" onClick={addSetupRow} disabled={!opEditor.operation_name?.trim()}
+                            title={opEditor.operation_name?.trim() ? 'Add another setup of this operation' : 'Select the operation first'}
+                            className="flex items-center gap-1 px-2.5 py-1.5 border border-dashed border-indigo-300 text-indigo-700 bg-white rounded text-xs hover:bg-indigo-50 disabled:opacity-40">
+                            <Plus className="w-3.5 h-3.5" /> Add Setup
+                          </button>
+                          {/* another plan of the same operation (own qty and start); only from the operation itself, not from a single setup */}
+                          {isLotHead(opEditor) && (
+                            <>
+                              <button type="button" onClick={addPlanLot}
+                                disabled={!opEditor.operation_name?.trim() || editorRemaining(opEditor) <= 0}
+                                title={!opEditor.operation_name?.trim() ? 'Select the operation first'
+                                  : editorRemaining(opEditor) <= 0 ? 'No qty remaining — enter a smaller Planned Qty first' : 'Plan the remaining qty separately (same setups, own qty and start)'}
+                                className="flex items-center gap-1 px-2.5 py-1.5 border border-dashed border-sky-300 text-sky-700 bg-white rounded text-xs hover:bg-sky-50 disabled:opacity-40">
+                                <Plus className="w-3.5 h-3.5" /> Add Plan
+                              </button>
+                              <span className="text-[11px] text-slate-500">
+                                Remaining qty <b className={editorRemaining(opEditor) > 0 ? 'text-amber-600' : 'text-emerald-600'}>{editorRemaining(opEditor)}</b> / {planTargetQty()}
+                              </span>
+                            </>
+                          )}
+                          <div className="flex gap-2 ml-auto">
                             <button type="button" onClick={() => setOpEditor(null)} className="px-3 py-1.5 text-xs text-slate-500 hover:text-slate-700">Cancel</button>
                             <button type="button" onClick={saveOperation} disabled={savingOp} className="px-3 py-1.5 bg-indigo-600 text-white rounded text-xs hover:bg-indigo-700 disabled:opacity-50">
                               {savingOp ? 'Saving…' : 'Save Operation'}
                             </button>
                           </div>
                         </div>
+                        </div>
                       </td>
                     </tr>
                   );
                   const canEdit = selectedPlanConfig?.wo_count === 0;
+                  // after the work order exists the Action column stays only for "Create Additional Plan" (edit / remove stay locked)
+                  const showActions = canEdit || (selectedPlanConfig?.operations || []).some((o) => o.plan_added);
+                  // Operation numbers: 1, 2, 3 ... (a grouped operation counts once; its setups are S1, S2 ...; Shipment has none)
+                  const opNoByIdx = (() => {
+                    const m = new Map();
+                    let c = 0;
+                    opDisplayRows.forEach((e, i) => {
+                      // Plan 2, 3 … of an operation keep the operation's number
+                      if (e.header) m.set(i, e.lot && opDisplayRows.slice(0, i).some((p) => p.header && p.lot && p.base === e.base && p.first?.source_item === e.first?.source_item) ? c : ++c);
+                      else if (!e.sub && String(e.op?.operation_name || '').trim().toLowerCase() !== 'shipment') m.set(i, ++c);
+                    });
+                    return m;
+                  })();
+                  // Jobs scheduled in Production Scheduling for one operation row (read only): WO qty • planned • balance, Job 1, Job 2 …
+                  const normTxt = (v) => String(v || '').trim().toLowerCase();
+                  const SchedJobs = ({ op }) => {
+                    const { workOrders, jobs } = planSchedJobs;
+                    if (!workOrders.length) return null;
+                    const item = normTxt(op.source_item || op.itemCode);
+                    const wo = workOrders.find((w) => item && normTxt(w.itemCode) === item) || (workOrders.length === 1 ? workOrders[0] : null);
+                    const name = normTxt(op.operation_name);
+                    const mine = jobs.filter((j) => {
+                      const jn = normTxt(j.operation);
+                      return (jn === name || jn === `${name} · setup 1`) && (!wo || j.workOrderId === wo.id);
+                    });
+                    const planned = mine.reduce((t, j) => t + (Number(j.qty) || 0), 0);
+                    const woQty = wo ? Number(wo.qty) || 0 : 0;
+                    const stCls = { DONE: 'bg-emerald-100 text-emerald-700', RUNNING: 'bg-blue-100 text-blue-700', HOLD: 'bg-amber-100 text-amber-700' };
+                    return (
+                      <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] leading-tight">
+                        {wo && (
+                          <span className="text-slate-500">
+                            WO {woQty} • planned {planned} • balance <b className={planned >= woQty ? 'text-emerald-600' : 'text-amber-600'}>{Math.max(woQty - planned, 0)}</b>
+                          </span>
+                        )}
+                        {mine.length === 0
+                          ? <span className="text-slate-400">• not scheduled yet</span>
+                          : mine.map((j, k) => (
+                            <span key={j.id} className={`px-1.5 py-0.5 rounded ${stCls[j.status] || 'bg-slate-100 text-slate-600'}`}
+                              title={`${j.operation} · ${j.status}${j.startAt ? ` · ${j.startAt}` : ''}`}>
+                              Job {k + 1}: {j.qty} pcs{j.machine ? ` · ${j.machine}` : ''}{j.status && j.status !== 'PENDING' ? ` · ${j.status.toLowerCase()}` : ''}
+                            </span>
+                          ))}
+                      </div>
+                    );
+                  };
+                  // an operation with its setups sits inside one light-blue box (header = top, last setup = bottom)
+                  const BLUE_BOX = 'bg-blue-50/70 [&>td]:border-blue-300 [&>td:first-child]:border-l-2 [&>td:last-child]:border-r-2';
+                  const NoBadge =({ n }) => (n ? <span className="shrink-0 min-w-[1.5rem] h-6 px-1 flex items-center justify-center rounded-full bg-slate-100 text-[11px] font-semibold text-slate-600">{n}</span> : <div className="w-1.5 h-1.5 bg-indigo-400 " />);
+                  // "+ Create Additional Plan": a new plan of the operation with its remaining qty (setups copied)
+                  const PlanMoreButton = ({ op }) => {
+                    const rem = opRemainingQty(op);
+                    return (
+                      <button type="button" onClick={() => startAdditionalPlan(op)} disabled={!!opEditor || rem <= 0}
+                        title={rem <= 0 ? 'The full plan qty is already planned for this operation' : `Plan the remaining ${rem} qty as a new plan (same setups)`}
+                        className="inline-flex items-center gap-1 whitespace-nowrap px-2 py-1 border border-dashed border-sky-300 text-sky-700 bg-white rounded text-[10px] hover:bg-sky-50 disabled:opacity-40">
+                        <Plus className="w-3 h-3" /> Create Additional Plan{rem > 0 ? ` (${rem})` : ''}
+                      </button>
+                    );
+                  };
+                  const renderGroupHeader = (g, idx) => (
+                    <tr key={`g${idx}`} className="bg-slate-50/70">
+                      <td className="py-3 px-2">
+                        <div className="flex items-center gap-2">
+                          <NoBadge n={opNoByIdx.get(idx)} />
+                          <div>
+                            <span className="text-slate-800 font-medium">{g.base}</span>
+                            {g.lot && <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-sky-600 text-white font-semibold">Plan {g.lot}</span>}
+                            <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">{g.members.length} setup{g.members.length === 1 ? '' : 's'}</span>
+                            {/* this plan's own qty; the operation's total over all its plans is shown once, on its first plan */}
+                            <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-700" title="Planned qty of this plan">Qty {Math.min(g.members.filter(isLotHead).reduce((t, m) => t + opQtyOf(m), 0) || opQtyOf(g.first), planQty)}</span>
+                            {!opDisplayRows.slice(0, idx).some((p) => p.header && p.base === g.base && p.first?.source_item === g.first?.source_item) && (() => {
+                              const totalPlanned = Math.min(planQty - opRemainingQty(g.first), planQty);
+                              const rem = Math.max(planQty - totalPlanned, 0);
+                              return (
+                                <span className={`ml-1 text-[10px] px-1.5 py-0.5 rounded ${rem > 0 ? 'bg-amber-50 text-amber-700' : 'bg-emerald-50 text-emerald-700'}`} title="All plans of this operation">
+                                  Planned {totalPlanned} / {planQty} · Remaining {rem}
+                                </span>
+                              );
+                            })()}
+                            <div className="text-xs text-slate-500">{g.first.source_item || g.first.itemCode || 'Main Item'}</div>
+                          </div>
+                        </div>
+                      </td>
+                      {SHOW_WS_RATE && <td className="py-3 px-2" />}
+                      <td className="py-3 px-2 text-slate-500">
+                        <span className={`p-1  text-xs    ${(g.first.process_type || g.first.operation_type || 'In-House') === 'Sub-Contract'
+                          ? 'bg-amber-50 text-amber-600 border border-amber-100'
+                          : 'bg-indigo-50 text-indigo-600 border border-indigo-100'
+                          }`}>
+                          {g.first.process_type || g.first.operation_type || 'In-House'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-2" />
+                      <td className="py-3 px-2" />
+                      <td className="py-3 px-2 text-right text-indigo-700 font-bold" title="Total of all setups">
+                        {Math.round(g.members.reduce((t, m) => t + execMinOf(m), 0))} min
+                      </td>
+                      {dtCell(timeline.get(g.members[0])?.s, 'font-medium')}
+                      {dtCell(timeline.get(g.members[g.members.length - 1])?.e, 'font-medium')}
+                      {SHOW_WS_RATE && <td className="py-3 px-2" />}
+                      {showActions && (
+                        <td className="py-3 px-2 text-center">
+                          {/* main operation: edit it with all its setups in the full form (setups below stay inline editable) */}
+                          {canEdit && g.first?.plan_added && (
+                            <button type="button" onClick={() => startEditOperationGroup(g.members)} disabled={!!opEditor}
+                              className="p-1 mb-1 text-blue-600 hover:bg-blue-50 rounded disabled:opacity-40" title="Edit operation with all setups (full form)">
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {/* on the last plan of the operation: plan the remaining qty as a new plan */}
+                          {g.first?.plan_added && !opDisplayRows.slice(idx + 1).some((p) => p.header && p.base === g.base && p.first?.source_item === g.first?.source_item) && (
+                            <PlanMoreButton op={g.first} />
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  );
                   return (
+                <>
+                {/* Add Operation form: opens above the table */}
+                {opEditor && (!opEditor.op_ref || opEditor.full_form) && (
+                  <table id="cwo-op-editor" className="w-full text-left text-xs mb-3 rounded-lg overflow-hidden border border-indigo-100"><tbody>{editorRow}</tbody></table>
+                )}
                 <table className="w-full text-left text-xs">
                   <thead className="sticky top-0 bg-white z-10 border-b border-slate-100">
                     <tr>
                       <th className="py-3 px-2  text-slate-400  ">Item / Operation</th>
-                      <th className="py-3 px-2  text-slate-400  ">Workstation</th>
+                      {SHOW_WS_RATE && <th className="py-3 px-2  text-slate-400  ">Workstation</th>}
                       <th className="py-3 px-2  text-slate-400  ">Process Type</th>
                       <th className="py-3 px-2  text-slate-400   text-right">Net Time (M/U)</th>
+                      <th className="py-3 px-2  text-slate-400   text-right">Setup (min)</th>
                       <th className="py-3 px-2  text-slate-400   text-right text-indigo-500">Execution Time</th>
-                      <th className="py-3 px-2  text-slate-400   text-right">Rate/Hr</th>
-                      {canEdit && <th className="py-3 px-2  text-slate-400   text-center">Action</th>}
+                      <th className="py-3 px-2  text-slate-400   text-right">Start</th>
+                      <th className="py-3 px-2  text-slate-400   text-right">End</th>
+                      {SHOW_WS_RATE && <th className="py-3 px-2  text-slate-400   text-right">Rate/Hr</th>}
+                      {showActions && <th className="py-3 px-2  text-slate-400   text-center">Action</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-50 ">
-                    {opEditor && !opEditor.op_ref && editorRow}
-                    {selectedPlanConfig?.operations?.length > 0 ? (
-                      selectedPlanConfig.operations.map((op, idx) => (
+                    {opDisplayRows.length > 0 ? (
+                      opDisplayRows.map((entry, idx) => entry.header ? renderGroupHeader(entry, idx) : ((op, sub, no) => (
+                        String(op.operation_name || '').trim().toLowerCase() === 'shipment' && !sub ? (
+                        // the last step (Shipment) is shown as a blue description box instead of an operation row
+                        <tr key={idx}>
+                          <td colSpan={colCount} className="px-2 py-3">
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border border-blue-300 bg-blue-50 px-3 py-2">
+                              <span className="text-xs font-semibold text-blue-700">Shipment</span>
+                              <span className="text-xs text-blue-600">Final step — goods are dispatched after the last operation.</span>
+                              <span className="text-xs text-slate-500">{op.source_item || op.itemCode || 'Main Item'}</span>
+                              <span className="ml-auto text-xs text-blue-700">
+                                {timeline.get(op)?.s ? `${fmtTime(timeline.get(op).s)} · ${fmtDate(timeline.get(op).s)}` : ''}
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                        ) :
                         <React.Fragment key={idx}>
-                        <tr className={`hover:bg-slate-50/50 transition-colors ${op.plan_added ? 'bg-emerald-50/40' : op.plan_edited ? 'bg-amber-50/40' : ''}`}>
-                          <td className="py-4 px-2">
+                        <tr className={`hover:bg-slate-50/50 transition-colors ${sub ? 'bg-white' : op.plan_added ? 'bg-emerald-50/40' : op.plan_edited ? 'bg-amber-50/40' : ''}`}>
+                          <td className={sub ? 'py-2 px-2' : 'py-4 px-2'}>
+                            {sub ? (
+                              // a setup under its operation: tree line + "S2  Setup 2"
+                              <div className="flex items-center gap-2 pl-1">
+                                <span className="w-4 text-center font-mono text-sm leading-none text-indigo-300">{entry.last ? '└' : '├'}</span>
+                                <span className="shrink-0 w-6 h-5 flex items-center justify-center rounded bg-indigo-100 text-[10px] font-bold text-indigo-700">S{no}</span>
+                                <span className="text-slate-600">Setup {no}</span>
+                                {op.plan_added && <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-700" title="Planned qty of this setup">Qty {opQtyOf(op)}</span>}
+                              </div>
+                            ) : null}
+                            {sub && <div className="pl-[3.75rem]"><SchedJobs op={op} /></div>}
+                            {sub ? null : (
                             <div className="flex items-center gap-2">
-                              <div className="w-1.5 h-1.5 bg-indigo-400 " />
+                              <NoBadge n={opNoByIdx.get(idx)} />
                               <div>
                                 <span className="text-slate-700 ">{op.operation_name}</span>
+                                {op.plan_added && <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-700" title="Planned qty">Qty {opQtyOf(op)} / {planQty}</span>}
                                 <div className="text-xs  text-slate-400 font-normal  flex items-center gap-1">
                                   {(() => {
                                     const itemCodeStr = (op.source_item || op.itemCode || '').toUpperCase();
@@ -5211,10 +6138,12 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                                   })()}
                                   <span className="text-slate-500">{op.source_item || op.itemCode || 'Main Item'}</span>
                                 </div>
+                                <SchedJobs op={op} />
                               </div>
                             </div>
+                            )}
                           </td>
-                          <td className="py-4 px-2 text-slate-500">{op.workstation || 'Unassigned'}</td>
+                          {SHOW_WS_RATE && <td className="py-4 px-2 text-slate-500">{op.workstation || 'Unassigned'}</td>}
                           <td className="py-4 px-2 text-slate-500">
                             <span className={`p-1  text-xs    ${(op.process_type || op.operation_type || 'In-House') === 'Sub-Contract'
                               ? 'bg-amber-50 text-amber-600 border border-amber-100'
@@ -5224,16 +6153,17 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                             </span>
                           </td>
                           <td className="py-4 px-2 text-right text-slate-400 ">{parseFloat(op.cycle_time_min) || Math.round(parseFloat(op.net_time || op.base_time || 0) * 60)} min</td>
+                          <td className="py-4 px-2 text-right text-slate-400 ">{parseFloat(op.setup_time_min) || 0} min</td>
                           <td className="py-4 px-2 text-right text-indigo-600 font-semibold ">
-                            {Math.round(
-                              ((parseFloat(op.cycle_time_min) || (parseFloat(op.net_time || op.base_time || 0) * 60)) * (selectedPlanConfig.target_qty || 1)) +
-                              parseFloat(op.setup_time_min || 0)
-                            )} min
+                            {/* Execution time = (unit qty × net time) + (unit qty × setup time) — same as the Setups table in the editor */}
+                            {Math.round(execMinOf(op))} min
                           </td>
-                          <td className="py-4 px-2 text-right text-slate-400">₹{op.hourly_rate || 0}</td>
-                          {canEdit && (
+                          {dtCell(timeline.get(op)?.s)}
+                          {dtCell(timeline.get(op)?.e)}
+                          {SHOW_WS_RATE && <td className="py-4 px-2 text-right text-slate-400">₹{op.hourly_rate || 0}</td>}
+                          {showActions && (
                             <td className="py-4 px-2 text-center whitespace-nowrap">
-                              {op.op_ref ? (
+                              {!canEdit ? null : op.op_ref ? (
                                 <div className="flex items-center justify-center gap-1">
                                   {op.plan_added && <span className="text-[9px] px-1 rounded bg-emerald-100 text-emerald-700">Added</span>}
                                   {op.plan_edited && <span className="text-[9px] px-1 rounded bg-amber-100 text-amber-700">Edited</span>}
@@ -5250,19 +6180,24 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                                   )}
                                 </div>
                               ) : <span className="text-[10px] text-slate-300">—</span>}
+                              {/* a single-setup operation: plan its remaining qty as a new plan */}
+                              {!sub && op.plan_added && (
+                                <div className="mt-1"><PlanMoreButton op={op} /></div>
+                              )}
                             </td>
                           )}
                         </tr>
-                        {opEditor && opEditor.op_ref && opEditor.op_ref === op.op_ref && editorRow}
+                        {opEditor && opEditor.op_ref && !opEditor.full_form && opEditor.op_ref === op.op_ref && editorRow}
                         </React.Fragment>
-                      ))
+                      ))(entry.op, entry.sub, entry.no))
                     ) : (
                       <tr>
-                        <td colSpan="7" className="py-12 text-center text-slate-400 italic">No manufacturing operations defined</td>
+                        <td colSpan={colCount} className="py-12 text-center text-slate-400 italic">No operations added yet — use <b>Add Operation</b> to add them</td>
                       </tr>
                     )}
                   </tbody>
                 </table>
+                </>
                   );
                 })()}
                 </>
@@ -5318,9 +6253,18 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
               >
                 Discard
               </button>
-              {selectedPlanConfig?.wo_count === 0 && (
+              {(selectedPlanConfig?.wo_count === 0 || planPendingWoQty() > 0) && (
                 <button
-                  onClick={() => handleCreateWorkOrders(selectedPlanConfig.id)}
+                  onClick={() => {
+                    if (selectedPlanConfig?.wo_count > 0) {
+                      // an additional plan made after the first work order: its own work order for the qty not in a work order yet
+                      handleCreateWorkOrders(selectedPlanConfig.id, planPendingWoQty(), true);
+                      return;
+                    }
+                    // first work order: the qty planned in Configure Work Order (nothing planned / full target = as before)
+                    const planned = planPlannedTotal();
+                    handleCreateWorkOrders(selectedPlanConfig.id, planned > 0 && planned < planTargetQty() ? planned : null);
+                  }}
                   disabled={initiatingProduction}
                   className="flex items-center gap-2 p-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 transition-all text-xs  shadow-sm shadow-indigo-100 disabled:opacity-50"
                 >
@@ -5332,7 +6276,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                   ) : (
                     <>
                       <Settings className="w-4 h-4" />
-                      Work Order
+                      Work Order{selectedPlanConfig?.wo_count > 0 ? ` (${planPendingWoQty()} qty)` : ''}
                     </>
                   )}
                 </button>
@@ -5340,7 +6284,9 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
             </div>
           </div>
         </div>
-      </Modal>
+        </div>
+      </div>
+      )}
 
       {/* Bulk Production Plan Creation Review Modal */}
       {renderBulkModal()}

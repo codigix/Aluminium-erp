@@ -19,6 +19,7 @@ const manage = authorize(['PROD_MANAGE']);
 router.get('/', view, handle(() => service.getBoard()));
 router.get('/work-orders', view, handle((req) => service.listWorkOrders(req.query.search)));
 router.get('/work-orders/:id/setups', view, handle((req) => service.getWorkOrderSetups(req.params.id)));
+router.get('/plans/:id/jobs', view, handle((req) => service.getPlanScheduledJobs(req.params.id)));
 
 router.post('/jobs/reset-queue', manage, handle((req) => service.resetQueue(req.body && req.body.machineId)));
 router.post('/jobs', manage, handle((req) => service.createJob(req.body, req.user && req.user.id)));

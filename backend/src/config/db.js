@@ -1050,6 +1050,46 @@ const ensureStockColumns = async () => {
     } catch (e) {
       console.error('production_plan_op_overrides table sync failed:', e.message);
     }
+    // Configure Work Order: planned start / end date-time of each plan operation (shown on the plan only)
+    for (const col of ['start_at', 'end_at']) {
+      try {
+        const [pc] = await connection.query(
+          "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'production_plan_op_overrides' AND COLUMN_NAME = ?",
+          [col]
+        );
+        if (pc.length === 0) {
+          await connection.query(`ALTER TABLE production_plan_op_overrides ADD COLUMN \`${col}\` DATETIME NULL`);
+          console.log(`production_plan_op_overrides.${col} column added`);
+        }
+      } catch (e) {
+        if (e.code !== 'ER_NO_SUCH_TABLE') console.error(`production_plan_op_overrides.${col} column sync failed:`, e.message);
+      }
+    }
+
+    // Configure Work Order: planned qty of each setup (NULL = the plan qty)
+    try {
+      const [pq] = await connection.query(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'production_plan_op_overrides' AND COLUMN_NAME = 'planned_qty'"
+      );
+      if (pq.length === 0) {
+        await connection.query('ALTER TABLE production_plan_op_overrides ADD COLUMN `planned_qty` DECIMAL(12,3) NULL');
+        console.log('production_plan_op_overrides.planned_qty column added');
+      }
+    } catch (e) {
+      if (e.code !== 'ER_NO_SUCH_TABLE') console.error('production_plan_op_overrides.planned_qty column sync failed:', e.message);
+    }
+    // Configure Work Order: plan (lot) number of each row — Plan 1, Plan 2 … of the same operation (NULL = saved before plans)
+    try {
+      const [ln] = await connection.query(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'production_plan_op_overrides' AND COLUMN_NAME = 'lot_no'"
+      );
+      if (ln.length === 0) {
+        await connection.query('ALTER TABLE production_plan_op_overrides ADD COLUMN `lot_no` INT NULL');
+        console.log('production_plan_op_overrides.lot_no column added');
+      }
+    } catch (e) {
+      if (e.code !== 'ER_NO_SUCH_TABLE') console.error('production_plan_op_overrides.lot_no column sync failed:', e.message);
+    }
 
     // Delivery Challan print: user edits per outward challan (print only)
     try {

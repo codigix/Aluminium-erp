@@ -86,7 +86,10 @@ const listWorkOrders = async () => {
   return rows;
 };
 
-const createWorkOrdersFromPlan = async (planId) => {
+// opts.qty: work order qty of the plan's item(s) = the qty planned in Configure Work Order (empty = as before).
+// opts.additional: a later work order for an additional plan's qty — a new work order of the item next to the
+// existing one (sub-assemblies are not repeated); the total of the item's work orders never passes the plan target.
+const createWorkOrdersFromPlan = async (planId, opts = {}) => {
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -95,6 +98,9 @@ const createWorkOrdersFromPlan = async (planId) => {
     const [plans] = await connection.query('SELECT * FROM production_plans WHERE id = ?', [planId]);
     if (plans.length === 0) throw new Error('Production Plan not found');
     const plan = plans[0];
+    const woQty = parseFloat(opts.qty) > 0 ? parseFloat(opts.qty) : null;
+    const additional = opts.additional === true;
+    if (additional && !woQty) throw new Error('Enter the qty of the additional work order');
 
     // Fetch LIVE operations from BOM (via productionPlanService)
     const productionPlanService = require('./productionPlanService');
@@ -133,7 +139,8 @@ const createWorkOrdersFromPlan = async (planId) => {
       
       if (!itemName) itemName = itemCode; // Fallback to code if still nothing
       const bomNo = itemData.bom_no;
-      const quantity = parseFloat(itemData.planned_qty || itemData.required_qty || 0);
+      const isPlanItem = sourceType === 'FG' || sourceType === 'PART';
+      const quantity = isPlanItem && woQty ? woQty : parseFloat(itemData.planned_qty || itemData.required_qty || 0);
       const salesOrderItemId = itemData.sales_order_item_id || null;
       const productionPlanItemId = sourceType === 'FG' ? itemData.id : null;
       const startDate = (itemData.planned_start_date || plan.start_date) || null;
@@ -141,10 +148,17 @@ const createWorkOrdersFromPlan = async (planId) => {
 
       // Check if WO already exists for this plan and item
       const [existing] = await connection.query(
-        'SELECT id, status FROM work_orders WHERE plan_id = ? AND item_code = ? AND source_type = ?',
+        'SELECT id, status, quantity FROM work_orders WHERE plan_id = ? AND item_code = ? AND source_type = ?',
         [planId, itemCode, sourceType]
       );
-      if (existing.length > 0) {
+      if (additional && isPlanItem) {
+        // an additional plan gets its own work order; all work orders of the item stay within the plan target
+        const already = existing.reduce((t, w) => t + (parseFloat(w.quantity) || 0), 0);
+        const target = parseFloat(plan.target_qty) || 0;
+        if (target > 0 && already + quantity > target) {
+          throw new Error(`Only ${Math.max(target - already, 0)} qty is left for a work order of ${itemCode} (target ${target}, work orders ${already})`);
+        }
+      } else if (existing.length > 0) {
         const woId = existing[0].id;
         // If WO is still DRAFT/PENDING, update its job cards to reflect latest updated BOM operations
         if (existing[0].status === 'DRAFT' || existing[0].status === 'PENDING') {
@@ -181,8 +195,8 @@ const createWorkOrdersFromPlan = async (planId) => {
       return workOrderId;
     };
 
-    // 1. Process Sub Assemblies FIRST
-    for (const sa of subAssemblies) {
+    // 1. Process Sub Assemblies FIRST (an additional work order is for the plan's item only)
+    for (const sa of (additional ? [] : subAssemblies)) {
       const woId = await createWO(sa, 'SA');
       if (woId) {
         createdWorkOrders.push(woId);

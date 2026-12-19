@@ -53,7 +53,9 @@ const getNextWoNumber = async (req, res) => {
 const createWorkOrdersFromPlan = async (req, res) => {
   try {
     const { planId } = req.params;
-    const workOrderIds = await workOrderService.createWorkOrdersFromPlan(planId);
+    // optional { qty, additional } from Configure Work Order (planned qty / an additional plan); no body = as before
+    const { qty, additional } = req.body || {};
+    const workOrderIds = await workOrderService.createWorkOrdersFromPlan(planId, { qty, additional: additional === true });
     res.status(201).json({ 
       message: `${workOrderIds.length} work orders created successfully`,
       workOrderIds 
