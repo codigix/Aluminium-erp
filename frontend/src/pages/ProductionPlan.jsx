@@ -534,6 +534,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
     const set = new Set();
     (selectedPlanConfig?.operations || []).forEach(o => { if (o.source_item) set.add(o.source_item); });
     if (selectedPlanConfig?.item_code) set.add(selectedPlanConfig.item_code);
+    // every item of the plan — the assembly and all its parts — even before any operation is added for it
+    Object.keys(selectedPlanConfig?.item_names || {}).forEach((code) => { if (code) set.add(code); });
     return Array.from(set);
   };
 
