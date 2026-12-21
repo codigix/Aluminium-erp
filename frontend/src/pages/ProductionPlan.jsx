@@ -757,15 +757,21 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
     extra_setups: [...(prev.extra_setups || []), { cycle_time_min: prev.cycle_time_min, setup_time_min: prev.setup_time_min }],
     extra_lots: (prev.extra_lots || []).map((l) => ({ ...l, setups: [...l.setups, { cycle_time_min: prev.cycle_time_min, setup_time_min: prev.setup_time_min }] }))
   }));
-  const updateSetupRow = (i, patch) => setOpEditor((prev) => ({
-    ...prev,
-    extra_setups: prev.extra_setups.map((s, k) => (k === i ? { ...s, ...patch } : s))
-  }));
+  // A change to a setup's time (qty, net time, setup time, start or end) puts the setups after it back to automatic:
+  // each starts when the previous one ends, without clicking anything
+  const TIME_KEYS = ['row_qty', 'cycle_time_min', 'setup_time_min', 'start_at', 'end_at'];
+  const autoFrom = (list, from) => (list || []).map((s, k) => (k >= from ? { ...s, start_at: '', end_at: '' } : s));
+  const updateMainRow = (patch) => setOpEditor((prev) => ({ ...prev, ...patch, extra_setups: autoFrom(prev.extra_setups, 0) }));
+  const updateSetupRow = (i, patch) => setOpEditor((prev) => {
+    const list = prev.extra_setups.map((s, k) => (k === i ? { ...s, ...patch } : s));
+    return { ...prev, extra_setups: Object.keys(patch).some((k) => TIME_KEYS.includes(k)) ? autoFrom(list, i + 1) : list };
+  });
   const removeSetupRow = (i) => setOpEditor((prev) => ({
     ...prev,
     // a saved setup removed in the full form is deleted when the form is saved
     removed_setups: prev.extra_setups[i]?.override_id ? [...(prev.removed_setups || []), prev.extra_setups[i].override_id] : prev.removed_setups,
-    extra_setups: prev.extra_setups.filter((_, k) => k !== i),
+    // the setups after the removed one move up (automatic start)
+    extra_setups: autoFrom(prev.extra_setups.filter((_, k) => k !== i), i),
     extra_lots: (prev.extra_lots || []).map((l) => ({ ...l, setups: l.setups.filter((_, m) => m !== i + 1) }))
   }));
 
@@ -804,6 +810,13 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       // the operation itself: saved as before (skipped only when it was not changed and setups are being added)
       const unchanged = initial && (extras.length > 0 || lots.length > 0) && Object.keys(initial).every((k) => String(initial[k] ?? '') === String(main[k] ?? ''));
       if (!unchanged) await putOp(main);
+      // saved setups removed in the full form: deleted first, so the numbers below do not count them
+      for (const overrideId of removedSetups) {
+        const r = await fetch(`${API_BASE}/production-plans/${selectedPlanConfig.id}/operations/${overrideId}`, {
+          method: 'DELETE', headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.error || b.message || 'Failed to remove setup'); }
+      }
       // each new setup becomes its own operation of this plan: "<operation> · Setup N"
       const base = setupBaseName(main.operation_name);
       let no = nextSetupNo(main.operation_name);
@@ -819,17 +832,13 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
           start_at: dtOut(times[xi + 1]?.s), end_at: dtOut(times[xi + 1]?.e),
           planned_qty: rowQtys[xi + 1],
           lot_no: lotNos.first,
-          // a saved setup opened in the full form keeps its row and its number; a new one gets the next number
-          ...(s.op_ref ? { op_ref: s.op_ref, operation_name: `${base} · Setup ${s.setup_no}` } : { operation_name: `${base} · Setup ${no++}` }),
+          // full form: the form lists every setup of the operation, so they are numbered in order (Setup 2, 3 …;
+          // the operation itself is Setup 1) — a saved setup keeps its row; otherwise a new setup gets the next number
+          ...(fullForm
+            ? { ...(s.op_ref ? { op_ref: s.op_ref } : {}), operation_name: `${base} · Setup ${xi + 2}` }
+            : s.op_ref ? { op_ref: s.op_ref, operation_name: `${base} · Setup ${s.setup_no}` } : { operation_name: `${base} · Setup ${no++}` }),
           cycle_time_min: s.cycle_time_min, setup_time_min: s.setup_time_min
         });
-      }
-      // saved setups removed in the full form
-      for (const overrideId of removedSetups) {
-        const r = await fetch(`${API_BASE}/production-plans/${selectedPlanConfig.id}/operations/${overrideId}`, {
-          method: 'DELETE', headers: { 'Authorization': `Bearer ${token}` }
-        });
-        if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.error || b.message || 'Failed to remove setup'); }
       }
       // each plan added in the form: its first row under the plain operation name, its setups as "<operation> · Setup N"
       const lotTimes = editorLotTimesRef.current || [];
@@ -5698,16 +5707,16 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                               label: SETUP_RE.test(opEditor.operation_name) ? opEditor.operation_name : base ? `${base} · Setup 1` : 'Setup 1',
                               tag: (String(opEditor.operation_name || '').match(SETUP_RE) || [])[1] || '1',
                               qtyVal: opEditor.row_qty,
-                              onQty: (v) => setOpEditor(prev => ({ ...prev, row_qty: v, end_at: '' })),
+                              onQty: (v) => updateMainRow({ row_qty: v, end_at: '' }),
                               cycle: opEditor.cycle_time_min,
                               setup: opEditor.setup_time_min,
-                              onCycle: (v) => setOpEditor(prev => ({ ...prev, cycle_time_min: v })),
-                              onSetup: (v) => setOpEditor(prev => ({ ...prev, setup_time_min: v })),
+                              onCycle: (v) => updateMainRow({ cycle_time_min: v, end_at: '' }),
+                              onSetup: (v) => updateMainRow({ setup_time_min: v, end_at: '' }),
                               startAt: opEditor.start_at || '',
                               // a new Start puts the End back to automatic (Start + Execution Time)
-                              onStart: (v) => setOpEditor(prev => ({ ...prev, start_at: v, end_at: '' })),
+                              onStart: (v) => updateMainRow({ start_at: v, end_at: '' }),
                               endAt: opEditor.end_at || '',
-                              onEnd: (v) => setOpEditor(prev => ({ ...prev, end_at: v })),
+                              onEnd: (v) => updateMainRow({ end_at: v }),
                               onRemove: null
                             },
                             ...(opEditor.extra_setups || []).map((s, i) => ({
@@ -5715,14 +5724,15 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                               idx: i + 1,
                               // a new plan numbers its own setups S1, S2 …; an opened row keeps the operation's numbering
                               // a saved setup (full form) shows its own number; new setups continue after the saved ones
-                              label: `${base || 'Operation'} · Setup ${s.setup_no || (opEditor.op_ref ? firstNo + (opEditor.extra_setups || []).slice(0, i).filter((x) => !x.setup_no).length : i + 2)}`,
-                              tag: String(s.setup_no || (opEditor.op_ref ? firstNo + (opEditor.extra_setups || []).slice(0, i).filter((x) => !x.setup_no).length : i + 2)),
+                              // (full form: numbered in order, as they are saved — Setup 2, 3 …)
+                              label: `${base || 'Operation'} · Setup ${opEditor.full_form ? i + 2 : s.setup_no || (opEditor.op_ref ? firstNo + (opEditor.extra_setups || []).slice(0, i).filter((x) => !x.setup_no).length : i + 2)}`,
+                              tag: String(opEditor.full_form ? i + 2 : s.setup_no || (opEditor.op_ref ? firstNo + (opEditor.extra_setups || []).slice(0, i).filter((x) => !x.setup_no).length : i + 2)),
                               qtyVal: s.row_qty,
                               onQty: (v) => updateSetupRow(i, { row_qty: v, end_at: '' }),
                               cycle: s.cycle_time_min,
                               setup: s.setup_time_min,
-                              onCycle: (v) => updateSetupRow(i, { cycle_time_min: v }),
-                              onSetup: (v) => updateSetupRow(i, { setup_time_min: v }),
+                              onCycle: (v) => updateSetupRow(i, { cycle_time_min: v, end_at: '' }),
+                              onSetup: (v) => updateSetupRow(i, { setup_time_min: v, end_at: '' }),
                               startAt: s.start_at || '',
                               onStart: (v) => updateSetupRow(i, { start_at: v, end_at: '' }),
                               endAt: s.end_at || '',
@@ -5757,12 +5767,16 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                           // Start / End of the rows of one plan: a Start typed in a row is used as is, otherwise the row
                           // starts when the previous one ends; an End typed is used when it is after the Start,
                           // otherwise End = Start + Execution Time
+                          // Setups never overlap: Setup 2, 3 … never start before the previous setup ends (a Start typed
+                          // earlier, or saved before an earlier setup got longer, is moved to that end and its End is recalculated)
                           const timesFor = (rows, q, from) => {
                             let cur = new Date(from);
-                            return rows.map((r) => {
-                              const typed = r.startAt ? new Date(r.startAt) : null;
-                              const s = typed && !Number.isNaN(typed.getTime()) ? typed : new Date(cur);
-                              const typedEnd = r.endAt ? new Date(r.endAt) : null;
+                            return rows.map((r, ri) => {
+                              const typedRaw = r.startAt ? new Date(r.startAt) : null;
+                              const typedOk = typedRaw && !Number.isNaN(typedRaw.getTime());
+                              const pushed = ri > 0 && typedOk && typedRaw < cur;
+                              const s = typedOk && !pushed ? typedRaw : new Date(cur);
+                              const typedEnd = r.endAt && !pushed ? new Date(r.endAt) : null;
                               const e = typedEnd && !Number.isNaN(typedEnd.getTime()) && typedEnd > s
                                 ? typedEnd
                                 : new Date(s.getTime() + Math.round(execWith(q, r)) * 60000);

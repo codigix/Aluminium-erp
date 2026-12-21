@@ -1190,7 +1190,8 @@ const ProductionScheduling = () => {
           const prev = i > 0 && rowsEff[i - 1].machineId === r.machineId ? planTimes[i - 1] : null;
           // an "Auto" setup on another machine: as shown in the form (when that machine is free)
           if (!own && !prev) { planTimes.push(jobPreviews[i] || null); return; }
-          const from = own ? rowFixed(r) : absToDt(prev.end);
+          // a setup's own start is used, but never before the previous setup's plan ends on the same machine (no overlap)
+          const from = own && !(prev && i > 0 && absOf(baseDate, rowFixed(r)) < prev.end) ? rowFixed(r) : absToDt(prev.end);
           planTimes.push(planFromFixed({ machineId: r.machineId, qty: r.qty, setupMin: r.setup + r.over, cycleMin: r.cycle, fixedStart: from }, shifts, downtimes, baseDate) || jobPreviews[i] || null);
         });
         // one job per setup, created in order so they run one after another
@@ -2208,7 +2209,9 @@ const ProductionScheduling = () => {
                           <div className="relative">
                             <input type="number" min="0" placeholder="0" title="Setup overtage (min) — added to this setup's time"
                               className="h-7 w-full pl-2 pr-8 text-xs border border-amber-200 rounded-md bg-amber-50/60 focus:outline-none focus:ring-2 focus:ring-amber-200 focus:border-amber-400"
-                              value={setupRows[i].over ?? ''} onChange={(e) => setRow(i, { over: e.target.value })} />
+                              value={setupRows[i].over ?? ''}
+                              // more (or less) overtime moves the setups after it: they go back to Auto (start when the previous one ends)
+                              onChange={(e) => { const v = e.target.value; setSetupRows((prev) => prev.map((x, k) => (k === i ? { ...x, over: v } : k > i ? { ...x, startAt: '' } : x))); }} />
                             <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 pointer-events-none">min</span>
                           </div>
                         </td>
