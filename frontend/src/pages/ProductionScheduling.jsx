@@ -729,9 +729,9 @@ const ProductionScheduling = () => {
   const rows = useMemo(
     () =>
       inHouse.map((j) => {
-        // Plan = the start time assigned to the job (it is the plan); otherwise the baseline saved when the job was
-        // scheduled (never moves); older jobs use the live plan
-        let p = planFromFixed(j, shifts, downtimes, baseDate) || (
+        // Plan = the baseline saved when the job was scheduled (never moves; it already starts at the assigned time);
+        // a job without one is planned from its assigned start; older jobs use the live plan
+        let p = (j.baselineStart && j.baselineEnd ? null : planFromFixed(j, shifts, downtimes, baseDate)) || (
           j.baselineStart && j.baselineEnd
             ? (() => {
                 const s = absOf(baseDate, j.baselineStart);
@@ -1181,6 +1181,18 @@ const ProductionScheduling = () => {
         if (urgentCtx && !urgentCtx.alreadyHeld) {
           await api(`/jobs/${urgentCtx.heldId}`, { method: 'PUT', body: { status: 'HOLD', workedMin: heldPatch.worked, workedFrom: heldPatch.workedFrom } });
         }
+        // Plan of each setup: Setup 1 (or a setup with its own typed start) starts at its assigned time; a setup
+        // without its own start follows the previous setup's plan end on the same machine (they never overlap)
+        const planTimes = [];
+        rowsEff.forEach((r, i) => {
+          if (urgentCtx) { planTimes.push(jobPreviews[i] || null); return; }
+          const own = i === 0 || !!r.startAt;
+          const prev = i > 0 && rowsEff[i - 1].machineId === r.machineId ? planTimes[i - 1] : null;
+          // an "Auto" setup on another machine: as shown in the form (when that machine is free)
+          if (!own && !prev) { planTimes.push(jobPreviews[i] || null); return; }
+          const from = own ? rowFixed(r) : absToDt(prev.end);
+          planTimes.push(planFromFixed({ machineId: r.machineId, qty: r.qty, setupMin: r.setup + r.over, cycleMin: r.cycle, fixedStart: from }, shifts, downtimes, baseDate) || jobPreviews[i] || null);
+        });
         // one job per setup, created in order so they run one after another
         for (let i = 0; i < rowsEff.length; i += 1) {
           const r = rowsEff[i];
@@ -1198,8 +1210,7 @@ const ProductionScheduling = () => {
               // Plan = how it looked when scheduled (never moves afterwards); a job given its own start time
               // is planned from that time
               ...(() => {
-                const fixedPlan = urgentCtx ? null : planFromFixed({ machineId: r.machineId, qty: r.qty, setupMin: r.setup + r.over, cycleMin: r.cycle, fixedStart: rowFixed(r) }, shifts, downtimes, baseDate);
-                const pv = fixedPlan || jobPreviews[i];
+                const pv = planTimes[i];
                 return { baselineStart: pv ? absToDt(pv.start) : null, baselineEnd: pv ? absToDt(pv.end) : null };
               })(),
               fixedStart: rowFixed(r),
@@ -1370,7 +1381,8 @@ const ProductionScheduling = () => {
     const live = res[er.id];
     const previews = tmps.map((t) => res[t.id]);
     // a job given its own start time is planned from that time; otherwise from the machine queue
-    const planned = planFromFixed(edited, shifts, downtimes, baseDate)
+    // (only when the start was changed in this form: a later setup carries Setup 1's start without owning it)
+    const planned = (startFix && startFix !== (er.fixedStart || null) ? planFromFixed(edited, shifts, downtimes, baseDate) : null)
       || runSchedule(er.isUrgent ? list : list.filter((j) => !j.isUrgent), machines, shifts, downtimes, 'plan', baseDate)[er.id];
     return { edited, startFix, live, planned, previews, tmps };
   };

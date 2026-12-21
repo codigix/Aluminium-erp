@@ -19,7 +19,10 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '/
 
 // Date + 12-hour time picker (same style as Production Scheduling): date, hour 01–12, minutes, AM/PM.
 // value / onChange use 'YYYY-MM-DDTHH:MM' (24-hour) like a datetime-local input.
-const PlanDateTime12 = ({ value, onChange }) => {
+// shiftFirst: an hour picked is read as Shift A time (8:00 AM – 8:00 PM): 8–11 → AM, 12 and 1–7 → PM;
+// the AM/PM box can still be changed by hand for a Shift B (night) time
+const shiftAPm = (h12) => Number(h12) === 12 || Number(h12) < 8;
+const PlanDateTime12 = ({ value, onChange, shiftFirst = false }) => {
   const [d = '', t = '08:00'] = String(value || '').split('T');
   const [hh = '08', mm = '00'] = String(t || '08:00').split(':');
   const h24 = Number(hh) || 0;
@@ -42,7 +45,7 @@ const PlanDateTime12 = ({ value, onChange }) => {
   return (
     <span className="inline-flex items-center gap-0.5 flex-nowrap whitespace-nowrap">
       <input type="date" className={`${cls} w-[108px]`} value={d} onChange={(e) => e.target.value && emit(e.target.value, h12, mm, pm)} />
-      <select className={`${cls} w-[44px]`} value={h12} onChange={(e) => emit(d, e.target.value, mm, pm)} title="Hour">
+      <select className={`${cls} w-[44px]`} value={h12} onChange={(e) => emit(d, e.target.value, mm, shiftFirst ? shiftAPm(e.target.value) : pm)} title={shiftFirst ? 'Hour (read as Shift A time; change AM/PM for night shift)' : 'Hour'}>
         {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{String(n).padStart(2, '0')}</option>)}
       </select>
       <span className="text-slate-400">:</span>
@@ -5839,7 +5842,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                                       {/* Start time: date + 12-hour time (hour, minutes, AM/PM) */}
                                       <td className={`${td} whitespace-nowrap`}>
                                         <span className="inline-flex items-center rounded-md border border-blue-300 bg-blue-50 px-1 py-0.5" title="Start date and time">
-                                          <PlanDateTime12 value={r.startAt || toLocalInput(times[ri].s)} onChange={r.onStart} />
+                                          <PlanDateTime12 shiftFirst value={r.startAt || toLocalInput(times[ri].s)} onChange={r.onStart} />
                                         </span>
                                       </td>
                                       {/* End time: Start + Execution Time by default, can be changed */}
