@@ -5686,14 +5686,24 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                           {!opEditor.op_ref || String(opEditor.op_ref).startsWith('ADD:') ? (
                             <div className="md:col-span-3">
                               <label className="text-[10px] text-slate-500">For item</label>
-                              <select value={opEditor.source_item} onChange={(e) => setOpEditor(prev => ({ ...prev, source_item: e.target.value }))}
-                                className="w-full p-1.5 border border-slate-200 rounded text-xs bg-white">
-                                {planSourceItems().map(s => {
-                                  // part code with its name (the saved value stays the code)
-                                  const nm = selectedPlanConfig?.item_names?.[String(s).trim()];
-                                  return <option key={s} value={s}>{nm && nm !== s ? `${s} — ${nm}` : s}</option>;
-                                })}
-                              </select>
+                              {/* searchable: part code with its name (the saved value stays the code); the plan's own item first */}
+                              <SearchableSelect
+                                value={opEditor.source_item}
+                                allowCustom={false}
+                                placeholder="Search item or part…"
+                                className="!p-1.5"
+                                options={(() => {
+                                  const main = String(selectedPlanConfig?.item_code || '').trim();
+                                  return planSourceItems()
+                                    .map((s) => {
+                                      const code = String(s).trim();
+                                      const nm = selectedPlanConfig?.item_names?.[code];
+                                      return { value: s, label: nm && nm !== code ? `${code} — ${nm}` : code, main: code === main };
+                                    })
+                                    .sort((a, b) => Number(b.main) - Number(a.main));
+                                })()}
+                                onChange={(e) => { const v = e.target.value; setOpEditor(prev => ({ ...prev, source_item: v })); }}
+                              />
                             </div>
                           ) : null}
                         </div>
@@ -6123,7 +6133,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                 <>
                 {/* Add Operation form: opens above the table */}
                 {opEditor && (!opEditor.op_ref || opEditor.full_form) && (
-                  <table id="cwo-op-editor" className="w-full text-left text-xs mb-3 rounded-lg overflow-hidden border border-indigo-100"><tbody>{editorRow}</tbody></table>
+                  <table id="cwo-op-editor" className="w-full text-left text-xs mb-3 rounded-lg border border-indigo-100"><tbody>{editorRow}</tbody></table>
                 )}
                 <table className="w-full text-left text-xs">
                   <thead className="sticky top-0 bg-slate-50 z-10 border-y border-slate-200">
