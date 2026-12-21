@@ -439,6 +439,27 @@ const getWorkOrderSetups = async (workOrderId) => {
     };
   });
 
+  // 1b. Operations added for this item in Configure Work Order after its work order was made have no job card yet:
+  // they are offered too (only this item's own added operations)
+  if (raw.length && overridesAll.length) {
+    const inCards = new Set(raw.map((o) => String(o.name || '').trim().toLowerCase()));
+    planOps
+      .filter((o) => !inCards.has(String(o.operation_name || '').trim().toLowerCase()))
+      .forEach((o) => {
+        inCards.add(String(o.operation_name || '').trim().toLowerCase());
+        raw.push({
+          name: o.operation_name,
+          processType: o.process_type || '',
+          workstationId: null,
+          workstationText: o.workstation || '',
+          cycleMin: Number(o.cycle_time_min || 0),
+          setupMin: Number(o.setup_time_min || 0),
+          startAt: o.start_at || null,
+          endAt: o.end_at || null
+        });
+      });
+  }
+
   // 2. No job cards yet: use the plan operations, then the item's saved routing
   if (!raw.length) {
     let source = planOps;
@@ -574,7 +595,14 @@ const getWorkOrderSetups = async (workOrderId) => {
   // when the plan has operations added in Configure Work Order but none for this item, this item has nothing to plan
   // (its job cards copied from another part's operations are not offered)
   const planHasAdded = overridesAll.length > 0;
-  const isPlannedOp = (name) => (planHasAdded ? addedBases.has(String(name || '').replace(SETUP_RE, '').trim().toLowerCase()) : true);
+  // a "· Setup N" row must be one added for this item itself (a job card copied from another part's setups is not offered)
+  const addedNames = new Set(forThisItem(overridesAll).map((o) => String(o.operation_name || '').trim().toLowerCase()).filter(Boolean));
+  const isPlannedOp = (name) => {
+    if (!planHasAdded) return true;
+    const n = String(name || '').trim().toLowerCase();
+    if (SETUP_RE.test(n)) return addedNames.has(n);
+    return addedBases.has(n.replace(SETUP_RE, '').trim());
+  };
 
   const seen = new Set();
   return raw

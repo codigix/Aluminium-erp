@@ -520,6 +520,43 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       .catch(() => {});
   }, [configModalOpen, selectedPlanConfig?.id]);
 
+  // Operations added after the work orders were made that are not in their item's work order yet ([{ woNumber, itemCode, operations }])
+  const [pendingWoOps, setPendingWoOps] = useState([]);
+  const [addingWoOps, setAddingWoOps] = useState(false);
+  const loadPendingWoOps = () => {
+    const id = selectedPlanConfig?.id;
+    if (!configModalOpen || !id || !(selectedPlanConfig?.wo_count > 0)) { setPendingWoOps([]); return; }
+    const token = localStorage.getItem('authToken');
+    fetch(`${API_BASE}/work-orders/plan-operations/${id}/pending`, { headers: { 'Authorization': `Bearer ${token}` } })
+      .then(r => (r.ok ? r.json() : []))
+      .then(d => setPendingWoOps(Array.isArray(d) ? d : []))
+      .catch(() => setPendingWoOps([]));
+  };
+  useEffect(loadPendingWoOps, [configModalOpen, selectedPlanConfig]); // eslint-disable-line react-hooks/exhaustive-deps
+  const addPendingOpsToWorkOrders = async () => {
+    const list = pendingWoOps.map((p) => `${p.itemCode} (${p.woNumber}): ${p.operations.join(', ')}`).join('\n');
+    const ok = await Swal.fire({
+      title: 'Add new operations to the work orders?',
+      text: `Each operation is added to its own part's existing work order — no new work order is made.\n\n${list}`,
+      icon: 'question', showCancelButton: true, confirmButtonColor: '#4f46e5', cancelButtonColor: '#64748b',
+      confirmButtonText: 'Yes, add them', cancelButtonText: 'Cancel'
+    });
+    if (!ok.isConfirmed) return;
+    try {
+      setAddingWoOps(true);
+      const token = localStorage.getItem('authToken');
+      const r = await fetch(`${API_BASE}/work-orders/plan-operations/${selectedPlanConfig.id}/add`, { method: 'POST', headers: { 'Authorization': `Bearer ${token}` } });
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(b.error || 'Failed to add operations to the work orders');
+      successToast(b.message || 'Operations added to the work orders');
+      loadPendingWoOps();
+    } catch (e) {
+      errorToast(e.message);
+    } finally {
+      setAddingWoOps(false);
+    }
+  };
+
   const reloadPlanConfig = async () => {
     if (!selectedPlanConfig?.id) return;
     const token = localStorage.getItem('authToken');
@@ -5448,7 +5485,9 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                     className="h-8 px-1.5 border border-slate-300 rounded text-xs text-slate-900 bg-white"
                   />
                 </label>
-                {selectedPlanConfig?.wo_count === 0 && (
+                {/* always shown: operations can be added for any part / the assembly, also after work orders exist
+                    (editing or removing saved operations stays locked once work orders exist) */}
+                {selectedPlanConfig && (
                   <button
                     type="button"
                     onClick={startAddOperation}
@@ -6342,6 +6381,18 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
               >
                 Discard
               </button>
+              {/* operations added after the work orders were made: added to their own part's existing work order */}
+              {selectedPlanConfig?.wo_count > 0 && pendingWoOps.length > 0 && (
+                <button
+                  onClick={addPendingOpsToWorkOrders}
+                  disabled={addingWoOps}
+                  title={pendingWoOps.map((p) => `${p.itemCode} (${p.woNumber}): ${p.operations.join(', ')}`).join('\n')}
+                  className="flex items-center gap-2 p-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 transition-all text-xs shadow-sm shadow-indigo-100 disabled:opacity-50"
+                >
+                  <Settings className="w-4 h-4" />
+                  {addingWoOps ? 'Processing...' : `Update Work Order (${pendingWoOps.reduce((t, p) => t + p.operations.length, 0)} new operation${pendingWoOps.reduce((t, p) => t + p.operations.length, 0) === 1 ? '' : 's'})`}
+                </button>
+              )}
               {(selectedPlanConfig?.wo_count === 0 || planPendingWoQty() > 0) && (
                 <button
                   onClick={() => {

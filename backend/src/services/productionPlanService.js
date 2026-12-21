@@ -115,10 +115,10 @@ const assertPlanHasNoWorkOrders = async (planId) => {
 
 // Save an edit (data.op_ref = 'BOM:..' / 'PPO:..') or add an operation (no op_ref) for this plan only
 const savePlanOperation = async (planId, data = {}) => {
-  // after work orders exist, only a new additional plan (Plan 2, 3 … of an added operation) may still be added;
-  // editing existing operations stays locked
-  const isAdditionalPlanRow = data.additional_plan === true && !data.op_ref && parseInt(data.lot_no) > 1;
-  if (!isAdditionalPlanRow) await assertPlanHasNoWorkOrders(planId);
+  // after work orders exist, a new row may still be added (a new operation for any part / the assembly, or a new
+  // Plan 2, 3 … of an added operation); editing existing operations stays locked
+  const isNewRow = !data.op_ref;
+  if (!isNewRow) await assertPlanHasNoWorkOrders(planId);
   const name = String(data.operation_name || '').trim();
   if (!name) { const e = new Error('Operation name is required'); e.statusCode = 400; throw e; }
   const num = (v) => (v === '' || v === null || v === undefined || !Number.isFinite(parseFloat(v)) ? 0 : Math.max(0, parseFloat(v)));

@@ -710,6 +710,134 @@ const createJobCardsForWorkOrder = async (workOrderId, connection, initialStatus
     );
   }
 };
+// Operations added in Configure Work Order after the plan's work orders were made: for each work order, the
+// operations added for its own item (a part: its part code; the top work order: its code or "Main Item") that have
+// no job card in that work order yet. Nothing else is changed: no new work order, the qty stays as it is.
+const pendingPlanOperations = async (planId, conn = pool) => {
+  const [wos] = await conn.query(
+    'SELECT id, wo_number, item_code, parent_wo_id, quantity FROM work_orders WHERE plan_id = ? ORDER BY id ASC',
+    [planId]
+  );
+  if (!wos.length) return [];
+  let added = [];
+  try {
+    [added] = await conn.query(
+      `SELECT operation_name, process_type, workstation, cycle_time_min, setup_time_min, hourly_rate, source_item
+       FROM production_plan_op_overrides WHERE plan_id = ? AND op_ref IS NULL ORDER BY sort_order ASC, id ASC`,
+      [planId]
+    );
+  } catch (e) {
+    if (e.code === 'ER_NO_SUCH_TABLE') return [];
+    throw e;
+  }
+  const norm = (v) => String(v || '').trim().toUpperCase();
+  const [cards] = await conn.query(
+    'SELECT id, work_order_id, operation_name, status, cycle_time, setup_time FROM job_cards WHERE work_order_id IN (?) ORDER BY id ASC',
+    [wos.map((w) => w.id)]
+  );
+  const num = (v) => Math.round((parseFloat(v) || 0) * 1000) / 1000;
+  // only the first work order of an item takes new operations (an additional work order of the same item is not repeated)
+  const seenItem = new Set();
+  const out = [];
+  for (const wo of wos) {
+    const code = norm(wo.item_code);
+    if (seenItem.has(code)) continue;
+    seenItem.add(code);
+    const mine = added.filter((o) => {
+      const s = norm(o.source_item);
+      return s === code || (!wo.parent_wo_id && (!s || s === 'MAIN ITEM'));
+    });
+    const woCards = cards.filter((c) => c.work_order_id === wo.id);
+    const have = new Set(woCards.map((c) => norm(c.operation_name)));
+    const missing = [];
+    // a job card of the same name that still has other times (e.g. copied from another part when the work order was
+    // made) and is not started yet: its times are set to this item's own operation
+    const updates = [];
+    const done = new Set();
+    mine.forEach((o) => {
+      const n = norm(o.operation_name);
+      if (!n || n === 'SHIPMENT' || n === 'DISPATCH' || done.has(n)) return;
+      done.add(n);
+      if (!have.has(n)) { missing.push(o); return; }
+      const card = woCards.find((c) => norm(c.operation_name) === n);
+      if (card && String(card.status || '').toUpperCase() === 'PENDING'
+        && (num(card.cycle_time) !== num(o.cycle_time_min) || num(card.setup_time) !== num(o.setup_time_min))) {
+        updates.push({ ...o, job_card_id: card.id });
+      }
+    });
+    if (missing.length || updates.length) {
+      out.push({ workOrderId: wo.id, woNumber: wo.wo_number, itemCode: wo.item_code, quantity: wo.quantity, operations: missing, updates });
+    }
+  }
+  return out;
+};
+
+const getPendingPlanOperations = async (planId) =>
+  (await pendingPlanOperations(planId)).map((p) => ({
+    workOrderId: p.workOrderId, woNumber: p.woNumber, itemCode: p.itemCode,
+    operations: [
+      ...p.operations.map((o) => o.operation_name),
+      ...p.updates.map((o) => `${o.operation_name} (update times)`)
+    ]
+  }));
+
+// Adds a job card for each pending operation to its item's existing work order (same values as when a work order is made)
+const addPlanOperationsToWorkOrders = async (planId) => {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const pending = await pendingPlanOperations(planId, connection);
+    let count = 0;
+    for (const p of pending) {
+      const [[mx]] = await connection.query('SELECT COALESCE(MAX(sequence_no), 0) m FROM job_cards WHERE work_order_id = ?', [p.workOrderId]);
+      let seq = Number(mx.m) || 0;
+      for (const op of p.operations) {
+        const [masterOps] = await connection.query(
+          'SELECT id, std_time, time_uom, hourly_rate FROM operations WHERE LOWER(TRIM(operation_name)) = LOWER(TRIM(?))',
+          [String(op.operation_name).replace(/\s*·\s*Setup\s+\d+\s*$/i, '')]
+        );
+        const [masterWs] = await connection.query(
+          'SELECT id FROM workstations WHERE LOWER(TRIM(workstation_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(workstation_code)) = LOWER(TRIM(?))',
+          [op.workstation || '', op.workstation || '']
+        );
+        const cycle = parseFloat(op.cycle_time_min) || 0;
+        const stdTime = cycle || parseFloat(masterOps[0]?.std_time) || 0;
+        const timeUom = cycle ? 'Min' : (masterOps[0]?.time_uom || 'Min');
+        const jcNo = await generateJobCardNo(connection);
+        await connection.execute(
+          `INSERT INTO job_cards
+           (job_card_no, work_order_id, operation_id, workstation_id, planned_qty, status, std_time, time_uom, hourly_rate, operation_name, execution_type, execution_mode, sequence_no, target_warehouse_id, cycle_time, setup_time)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            jcNo, p.workOrderId, masterOps[0]?.id || null, masterWs[0]?.id || null,
+            parseFloat(p.quantity || 1), 'PENDING', stdTime, timeUom,
+            parseFloat(op.hourly_rate) || masterOps[0]?.hourly_rate || 0,
+            op.operation_name, op.process_type || 'In-House', 'In-house', ++seq, null,
+            cycle, parseFloat(op.setup_time_min) || 0
+          ]
+        );
+        count++;
+      }
+      for (const op of p.updates) {
+        const cycle = parseFloat(op.cycle_time_min) || 0;
+        const [r] = await connection.execute(
+          `UPDATE job_cards SET std_time = ?, time_uom = 'Min', cycle_time = ?, setup_time = ?, execution_type = ?
+           WHERE id = ? AND work_order_id = ? AND status = 'PENDING'`,
+          [cycle, cycle, parseFloat(op.setup_time_min) || 0, op.process_type || 'In-House', op.job_card_id, p.workOrderId]
+        );
+        count += r.affectedRows ? 1 : 0;
+      }
+    }
+    await connection.commit();
+    return { added: count, workOrders: pending.map((p) => p.woNumber) };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
+
 const updateWorkOrderStatus = async (id, status) => {
   const connection = await pool.getConnection();
   try {
@@ -905,6 +1033,8 @@ const cleanUnnecessaryChildPartShipments = async (connectionOrPool = null) => {
 module.exports = {
   listWorkOrders,
   createWorkOrdersFromPlan,
+  getPendingPlanOperations,
+  addPlanOperationsToWorkOrders,
   createWorkOrder,
   getWorkOrderById,
   updateWorkOrderStatus,

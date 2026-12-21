@@ -8,6 +8,8 @@ router.use(authenticate);
 router.get('/', authorize(['PROD_VIEW']), workOrderController.listWorkOrders);
 router.post('/', authorize(['PROD_MANAGE']), workOrderController.createWorkOrder);
 router.post('/create-from-plan/:planId', authorize(['PROD_MANAGE']), workOrderController.createWorkOrdersFromPlan);
+router.get('/plan-operations/:planId/pending', authorize(['PROD_VIEW']), workOrderController.getPendingPlanOperations);
+router.post('/plan-operations/:planId/add', authorize(['PROD_MANAGE']), workOrderController.addPlanOperationsToWorkOrders);
 router.get('/next-number', authorize(['PROD_VIEW']), workOrderController.getNextWoNumber);
 router.get('/:id', authorize(['PROD_VIEW']), workOrderController.getWorkOrderById);
 router.get('/:id/material-requirements', authorize(['PROD_VIEW']), workOrderController.getMaterialRequirements);

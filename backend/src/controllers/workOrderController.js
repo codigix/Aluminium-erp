@@ -102,11 +102,32 @@ const updateMaterialConsumption = async (req, res) => {
   }
 };
 
+// Operations added in Configure Work Order after the work orders were made (not yet in their work order)
+const getPendingPlanOperations = async (req, res) => {
+  try {
+    res.json(await workOrderService.getPendingPlanOperations(req.params.planId));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// Adds those operations as job cards to each item's existing work order (no new work order)
+const addPlanOperationsToWorkOrders = async (req, res) => {
+  try {
+    const result = await workOrderService.addPlanOperationsToWorkOrders(req.params.planId);
+    res.json({ message: `${result.added} operation${result.added === 1 ? '' : 's'} added to ${result.workOrders.join(', ') || 'the work orders'}`, ...result });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
 module.exports = {
   listWorkOrders,
   getWorkOrderById,
   createWorkOrder,
   createWorkOrdersFromPlan,
+  getPendingPlanOperations,
+  addPlanOperationsToWorkOrders,
   updateStatus,
   getNextWoNumber,
   deleteWorkOrder,
