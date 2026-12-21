@@ -1954,10 +1954,18 @@ const ProductionScheduling = () => {
         <label className="block"><b className="text-indigo-600">1</b> Assembly / main part (from work orders)
           <SearchSelect
             value={asmId}
-            onChange={pickAssembly}
+            // a part picked here (listed under its assembly) selects the assembly and that part in one go
+            onChange={(v) => {
+              const s = String(v ?? '');
+              if (s.startsWith('part:')) {
+                const part = workOrders.find((w) => String(w.id) === s.slice(5));
+                if (part) { setAsmId(part.parentWoId); pickWorkOrder(part.id); return; }
+              }
+              pickAssembly(v);
+            }}
             placeholder={loading ? 'Loading…' : asmList.length ? 'Select assembly… (type to search)' : 'No open work orders'}
             options={(() => {
-              // grouped: assemblies (work orders with parts) first, then single parts (display only)
+              // grouped: assemblies (work orders with parts) first, each followed by its parts; then single parts
               const all = asmList.map((w) => {
                 const n = partsOf(w.id).length;
                 return { value: w.id, n, label: `${w.part}${w.name ? ` — ${w.name}` : ''} • ${w.woNumber} • Qty ${w.qty}${n ? ` • ${n} part${n > 1 ? 's' : ''}` : ''}` };
@@ -1965,7 +1973,14 @@ const ProductionScheduling = () => {
               const asms = all.filter((o) => o.n > 0);
               const parts = all.filter((o) => o.n === 0);
               return [
-                ...asms.map(({ n, ...o }) => ({ ...o, group: `Assembly (${asms.length})` })),
+                ...asms.flatMap(({ n, ...o }) => [
+                  { ...o, group: `Assembly (${asms.length})` },
+                  ...partsOf(o.value).map((p) => ({
+                    value: `part:${p.id}`,
+                    group: `Assembly (${asms.length})`,
+                    label: `    ↳ ${p.part}${p.name ? ` — ${p.name}` : ''} • ${p.woNumber} • Qty ${p.qty}`
+                  }))
+                ]),
                 ...parts.map(({ n, ...o }) => ({ ...o, group: `Part (${parts.length})` }))
               ];
             })()}
