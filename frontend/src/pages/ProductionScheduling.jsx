@@ -1353,7 +1353,7 @@ const ProductionScheduling = () => {
   const moveJob = (id, direction) => run(() => api(`/jobs/${id}/move`, { method: 'POST', body: { direction } }));
   // Edit a planned job: the same fields as the Plan a job form (quantity, operator, machine, time per piece, setup, start time).
   // The work order and the operation stay as planned.
-  const openEdit = (r) =>
+  const openEdit = (r) => {
     setEditJob({
       id: r.id,
       qty: String(r.qty),
@@ -1361,8 +1361,32 @@ const ProductionScheduling = () => {
       machineId: String(r.machineId ?? ''),
       operatorId: String(r.operatorId ?? ''),
       startAt: r.fixedStart ? r.fixedStart.replace(' ', 'T') : '',
+      // setup time of the operation (work order / production plan) and the setup overtime on top of it;
+      // until they are loaded the job's saved setup time is shown as is
+      baseSetup: null,
+      over: '',
+      planEnd: '',
       extra: [] // setups added in this form: [{ cycle }] — each becomes a new job after this one
     });
+    // split the saved setup time into the operation's setup time + setup overtime (as in the Plan a job form)
+    if (!r.workOrderId) return;
+    api(`/work-orders/${r.workOrderId}/setups`).then((list) => {
+      const re = /\s*·\s*Setup\s+(\d+)\s*$/i;
+      const opName = String(r.operation || '');
+      const base = opName.replace(re, '').trim().toLowerCase();
+      const no = Number((opName.match(re) || [])[1]) || 1;
+      const s = (list || []).find((x) => {
+        const n = String(x.name || '');
+        return n.replace(re, '').trim().toLowerCase() === base && (Number((n.match(re) || [])[1]) || 1) === no;
+      });
+      if (!s) return;
+      const baseSetup = Number(s.setupMin) || 0;
+      const saved = Number(r.setupMin) || 0;
+      setEditJob((prev) => (prev && prev.id === r.id
+        ? { ...prev, baseSetup: Math.min(baseSetup, saved), over: saved > baseSetup ? String(Math.round((saved - baseSetup) * 100) / 100) : '', planEnd: s.endAt || '' }
+        : prev));
+    }).catch(() => {});
+  };
   // Setup numbering of an operation: "Milling · Setup 2" -> base "Milling", number 2. A job without a number is Setup 1.
   const setupInfo = (er) => {
     const baseOp = String(er.operation || '').split(' · ')[0];
@@ -1373,7 +1397,9 @@ const ProductionScheduling = () => {
   // What the schedule would look like with the edited values (used by the form preview and when saving)
   const editRun = (er) => {
     const startFix = editJob.startAt ? editJob.startAt.replace('T', ' ') : null;
-    const edited = { ...er, qty: Number(editJob.qty) || 0, cycleMin: Number(editJob.cycle) || 0, machineId: Number(editJob.machineId) || er.machineId, fixedStart: startFix };
+    // setup time = the operation's setup time + setup overtime typed here (the saved setup time until those are loaded)
+    const setupMin = editJob.baseSetup != null ? editJob.baseSetup + (Number(editJob.over) || 0) : Number(er.setupMin) || 0;
+    const edited = { ...er, qty: Number(editJob.qty) || 0, cycleMin: Number(editJob.cycle) || 0, setupMin, machineId: Number(editJob.machineId) || er.machineId, fixedStart: startFix };
     // new setups run one after another at the end of the machine queue, like in the Plan a job form
     const tmps = editJob.extra.map((x, i) => ({ id: -(i + 1), machineId: edited.machineId, qty: edited.qty, setupMin: er.setupMin || 0, cycleMin: Number(x.cycle) || 0, actualMin: null, isUrgent: false, fixedStart: null }));
     const list = [...inHouse.map((j) => (j.id === er.id ? edited : j)), ...tmps];
@@ -1405,13 +1431,18 @@ const ProductionScheduling = () => {
         body: {
           qty: edited.qty,
           cycleMin: edited.cycleMin,
+          setupMin: edited.setupMin,
           machineId: edited.machineId,
           operatorId: opId,
           fixedStart: startFix,
           // adding setups: this job becomes "Setup 1" when it had no number yet
           ...(editJob.extra.length && !info.numbered ? { operation: `${info.baseOp} · Setup ${info.myNo}` } : {}),
-          // the plan is the edited plan from now on
-          ...(planned ? { baselineStart: absToDt(planned.start), baselineEnd: absToDt(planned.end) } : {})
+          // the plan is the edited plan from now on; saved without a change to qty, time per piece, machine
+          // or start: the saved plan is kept as it is
+          ...(planned && !(
+            edited.qty === Number(er.qty) && edited.cycleMin === Number(er.cycleMin) && edited.setupMin === Number(er.setupMin) && edited.machineId === er.machineId
+            && (startFix || null) === (er.fixedStart || null) && er.baselineStart && er.baselineEnd
+          ) ? { baselineStart: absToDt(planned.start), baselineEnd: absToDt(planned.end) } : {})
         }
       });
       for (let i = 0; i < editJob.extra.length; i += 1) {
@@ -3217,110 +3248,160 @@ const ProductionScheduling = () => {
         const clash = opId && live ? operatorClash(opId, live.start, endAbs ?? live.end, [er.id]) : [];
         const myTotal = edited.setupMin + edited.qty * edited.cycleMin;
         const total = myTotal + tmps.reduce((s, t) => s + t.setupMin + t.qty * t.cycleMin, 0);
+        // same layout as the "+ Plan job" pop-up: job details on the left, setups and timing on the right
+        const machineOpts = machines.map((m) => ({ value: String(m.id), label: `${m.name} • free ${stamp(machineFreeAt(m.id))}` }));
         return (
           <div className="fixed inset-0 z-[60] flex items-start justify-center bg-slate-900/40 p-4 overflow-y-auto" onClick={() => setEditJob(null)}>
-            <div className="relative w-full max-w-2xl my-6" onClick={(e) => e.stopPropagation()}>
+            <div className="relative w-full max-w-[1320px] my-6" onClick={(e) => e.stopPropagation()}>
               <button className="absolute right-3 top-2 z-10 p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100" onClick={() => setEditJob(null)} title="Close"><X size={18} /></button>
               <div className="shadow-2xl rounded-xl">
                 <Section title="Edit planned job" hint="times are calculated for you">
-                  <div className="space-y-2 text-[11px] text-slate-500">
-                    <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)] gap-5 items-start text-[11px] text-slate-500">
+                    {/* left — job details */}
+                    <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+                      <div className="flex items-center gap-1.5 pb-1 text-xs font-semibold text-slate-700 border-b border-slate-200"><ClipboardList size={13} className="text-indigo-500" /> Job details</div>
                       <div className="block"><b className="text-indigo-600">1</b> Assembly / part (work order)
-                        <div className="mt-1 min-h-8 px-2 py-1.5 flex items-center rounded-md border border-slate-200 bg-slate-50 text-xs text-slate-700">{er.partCode || er.part}{er.partName ? ` — ${er.partName}` : ''}{er.woNumber ? ` • ${er.woNumber}` : ''}</div>
+                        <div className="mt-1 min-h-8 px-2 py-1.5 flex items-center rounded-md border border-slate-200 bg-white text-xs text-slate-700">{er.partCode || er.part}{er.partName ? ` — ${er.partName}` : ''}{er.woNumber ? ` • ${er.woNumber}` : ''}</div>
                       </div>
                       <div className="block"><b className="text-indigo-600">2</b> Setup / operation
-                        <div className="mt-1 min-h-8 px-2 py-1.5 flex items-center rounded-md border border-slate-200 bg-slate-50 text-xs text-slate-700">{er.operation}</div>
+                        <div className="mt-1 min-h-8 px-2 py-1.5 flex items-center rounded-md border border-slate-200 bg-white text-xs text-slate-700">{er.operation}</div>
                       </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="block"><b className="text-indigo-600">3</b> Quantity
-                        <input type="number" min="1" className={`${inputCls} block w-full`} value={editJob.qty} onChange={(e) => setEditJob({ ...editJob, qty: e.target.value })} />
-                      </label>
-                      <label className="block"><b className="text-indigo-600">5</b> Operator
-                        <SearchSelect
-                          value={editJob.operatorId}
-                          onChange={(v) => setEditJob({ ...editJob, operatorId: v === '' || v == null ? '' : String(v) })}
-                          placeholder="Unassigned"
-                          options={[
-                            { value: '', label: 'Unassigned' },
-                            ...operators.map((o) => {
-                              const busy = live ? operatorClash(o.id, live.start, live.end, [er.id]).length > 0 : false;
-                              return { value: String(o.id), disabled: busy, label: `${live ? operatorOptionLabel(o, live.start, live.end, [er.id]) : o.name}${busy ? ' — not available at this time' : ''}` };
-                            })
-                          ]}
-                        />
-                        {clash.length > 0 && <span className="block mt-1 text-[10px] text-rose-600 font-medium">⛔ {opName(opId)} is busy at this time ({clashText(clash)}). Choose another operator, or change the machine / start time.</span>}
-                      </label>
-                    </div>
-                    <label className="block"><b className="text-indigo-600">4</b> Machine
-                      <SearchSelect
-                        value={editJob.machineId}
-                        onChange={(v) => setEditJob({ ...editJob, machineId: String(v) })}
-                        placeholder="—"
-                        options={machines.map((m) => ({ value: String(m.id), label: `${m.name} • free ${stamp(machineFreeAt(m.id))}` }))}
-                      />
-                    </label>
-                    <div className="border border-slate-200 rounded-lg p-2.5 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <div className="text-xs font-medium text-slate-700">Setups for {info.baseOp} <span className="font-normal text-slate-400">— each setup has its own cycle time</span></div>
-                        <button className={btnGhost} onClick={() => setEditJob({ ...editJob, extra: [...editJob.extra, { cycle: '' }] })}><Plus size={12} /> Add setup</button>
-                      </div>
-                      <div className="bg-slate-50 border border-slate-100 rounded-md p-2 space-y-1.5">
-                        <label className="block text-xs font-semibold text-slate-800">{info.numbered || editJob.extra.length ? `Setup ${info.myNo}` : 'Setup 1'}
-                          <div className="relative mt-1">
-                            <input type="number" min="0" className={`${inputCls} block w-full pr-10 font-normal`} placeholder="Time per piece" value={editJob.cycle} onChange={(e) => setEditJob({ ...editJob, cycle: e.target.value })} />
-                            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 pointer-events-none">min</span>
-                          </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="block"><b className="text-indigo-600">3</b> Quantity
+                          <input type="number" min="1" className={`${inputCls} block w-full`} value={editJob.qty} onChange={(e) => setEditJob({ ...editJob, qty: e.target.value })} />
                         </label>
-                        <div className="flex flex-wrap justify-between gap-x-3 text-xs text-slate-700">
-                          <span><b>Setup {info.myNo}</b> = {edited.qty} × {edited.cycleMin}m = <b className="text-indigo-700">{edited.qty * edited.cycleMin}m</b> <span className="text-slate-500">({fmtDur(edited.qty * edited.cycleMin)})</span>{edited.setupMin > 0 && <span className="text-slate-400"> + {edited.setupMin}m setup</span>}</span>
-                          {live && <span className="text-slate-500">{stamp(live.start)} → {stamp(live.end)}</span>}
-                        </div>
+                        <label className="block"><b className="text-indigo-600">5</b> Operator
+                          <SearchSelect
+                            value={editJob.operatorId}
+                            onChange={(v) => setEditJob({ ...editJob, operatorId: v === '' || v == null ? '' : String(v) })}
+                            placeholder="Unassigned"
+                            options={[
+                              { value: '', label: 'Unassigned' },
+                              ...operators.map((o) => {
+                                const busy = live ? operatorClash(o.id, live.start, live.end, [er.id]).length > 0 : false;
+                                return { value: String(o.id), disabled: busy, label: `${live ? operatorOptionLabel(o, live.start, live.end, [er.id]) : o.name}${busy ? ' — not available at this time' : ''}` };
+                              })
+                            ]}
+                          />
+                        </label>
                       </div>
-                      {editJob.extra.map((x, i) => (
-                        <div key={i} className="bg-slate-50 border border-slate-100 rounded-md p-2 space-y-1.5">
-                          <div className="flex items-end gap-2">
-                            <label className="flex-1 text-xs font-semibold text-slate-800">Setup {info.nextNo + i} <span className="font-normal text-indigo-600">· new</span>
-                              <div className="relative mt-1">
-                                <input type="number" min="0" className={`${inputCls} block w-full pr-10 font-normal`} placeholder="Time per piece" value={x.cycle} onChange={(e) => setEditJob({ ...editJob, extra: editJob.extra.map((y, k) => (k === i ? { cycle: e.target.value } : y)) })} />
-                                <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 pointer-events-none">min</span>
-                              </div>
-                            </label>
-                            <button className="p-1.5 mb-0.5 text-slate-400 hover:text-rose-600" onClick={() => setEditJob({ ...editJob, extra: editJob.extra.filter((_, k) => k !== i) })} title="Remove setup"><Trash2 size={14} /></button>
-                          </div>
-                          <div className="flex flex-wrap justify-between gap-x-3 text-xs text-slate-700">
-                            <span><b>Setup {info.nextNo + i}</b> = {tmps[i].qty} × {tmps[i].cycleMin}m = <b className="text-indigo-700">{tmps[i].qty * tmps[i].cycleMin}m</b> <span className="text-slate-500">({fmtDur(tmps[i].qty * tmps[i].cycleMin)})</span></span>
-                            {previews[i] && <span className="text-slate-500">{stamp(previews[i].start)} → {stamp(previews[i].end)}</span>}
-                          </div>
-                        </div>
-                      ))}
-                      <div className="flex justify-between text-xs text-slate-700 bg-indigo-50/60 border border-indigo-100 rounded-md px-2.5 py-1.5">
-                        <span>Total <b className="text-indigo-700">{fmtDur(total)}</b>{tmps.length > 0 && <span className="text-slate-400"> ({[myTotal, ...tmps.map((t) => t.setupMin + t.qty * t.cycleMin)].map(fmtDur).join(' + ')})</span>}</span>
-                        {opName(opId) && <span>Operator <b>{opName(opId)}</b></span>}
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-[1fr_auto_1fr_auto_1fr] items-end gap-2 rounded-lg border-2 border-indigo-200 bg-white p-2.5">
-                      <label className="text-[11px] text-slate-500">
-                        <b className="text-indigo-600">6</b> <span className="font-medium text-slate-700">Start time</span>
-                        <div className="mt-1">
-                          <DateTime12 value={editJob.startAt || (live ? toInputDt(live.start) : '')} onChange={(v) => setEditJob({ ...editJob, startAt: v })} />
-                        </div>
+                      {clash.length > 0 && <span className="block text-[10px] text-rose-600 font-medium">⛔ {opName(opId)} is busy at this time ({clashText(clash)}). Choose another operator, or change the machine / start time.</span>}
+                      <label className="block"><b className="text-indigo-600">4</b> Machine
+                        <SearchSelect
+                          value={editJob.machineId}
+                          onChange={(v) => setEditJob({ ...editJob, machineId: String(v) })}
+                          placeholder="—"
+                          options={machineOpts}
+                        />
                       </label>
-                      <span className="pb-2 text-slate-300">+</span>
-                      <div className="text-[11px] text-slate-500">
-                        <span className="font-medium text-slate-700">Planned duration</span>
-                        <div className="mt-1 h-8 px-2 flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"><Clock size={13} className="text-slate-400" /> {durHM(total)}</div>
-                      </div>
-                      <span className="pb-2 text-indigo-400">→</span>
-                      <div className="text-[11px] text-slate-500">
-                        <span className="font-medium text-indigo-700">End time</span> <span className="text-slate-400">(auto)</span>
-                        <div className="mt-1 h-8 px-2 flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-800"><Clock size={13} className="text-indigo-400" /> {endAbs != null ? dtLabel(endAbs) : '—'}</div>
-                      </div>
                     </div>
-                    {startFix && <div className="text-right"><button className="text-[11px] text-indigo-600 hover:underline" onClick={() => setEditJob({ ...editJob, startAt: '' })}>Auto start</button></div>}
-                    <div className="flex gap-2">
-                      <button className={`${btnGhost} flex-1`} onClick={() => setEditJob(null)}>Cancel</button>
-                      <button className={`${btnPrimary} flex-[2]`} disabled={!(edited.qty > 0) || clash.length > 0 || editJob.extra.some((x) => !(Number(x.cycle) > 0))} onClick={saveEdit}><Check size={14} /> Save changes</button>
+                    {/* right — setups, start / end time, and the save button */}
+                    <div className="space-y-2 min-w-0">
+                      <div className="flex items-center gap-1.5 pb-1 text-xs font-semibold text-slate-700 border-b border-slate-200"><CalendarClock size={13} className="text-indigo-500" /> Setups &amp; timing</div>
+                      <div className="border border-slate-200 rounded-lg p-2.5 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <div className="text-xs font-medium text-slate-700">Setups for {info.baseOp} <span className="font-normal text-slate-400">— each setup has its own cycle time</span></div>
+                          <button className={btnGhost} onClick={() => setEditJob({ ...editJob, extra: [...editJob.extra, { cycle: editJob.cycle }] })}><Plus size={12} /> Add setup</button>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 bg-white">
+                          <table className="w-full table-fixed text-xs">
+                            <colgroup>
+                              <col className="w-[110px]" />
+                              <col className="w-[120px]" />
+                              <col className="w-[110px]" />
+                              <col />
+                              <col className="w-[300px]" />
+                              <col className="w-[32px]" />
+                            </colgroup>
+                            <thead className="bg-slate-50 border-b border-slate-100">
+                              <tr className="text-[10px] font-medium text-slate-500 whitespace-nowrap">
+                                <th className="px-2 py-1.5 text-left">Setup</th>
+                                <th className="px-1 py-1.5 text-left text-indigo-600">Execution time</th>
+                                <th className="px-1 py-1.5 text-left text-amber-600">Setup overtage</th>
+                                <th className="px-1 py-1.5 text-left">Machine</th>
+                                <th className="px-1 py-1.5 text-left">Start time <span className="font-normal text-slate-400">→ end (auto)</span></th>
+                                <th />
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {/* this job */}
+                              <tr className="align-middle">
+                                <td className="px-2 py-2">
+                                  <div className="flex items-center gap-1">
+                                    <span className="h-5 min-w-[1.4rem] px-1 flex items-center justify-center rounded bg-indigo-100 text-[10px] font-bold text-indigo-700">S{info.myNo}</span>
+                                    <span className="font-semibold text-slate-800 truncate">Setup {info.myNo}</span>
+                                  </div>
+                                  {editJob.planEnd && <div className="mt-0.5 text-[9px] leading-tight text-slate-400" title="End saved on the production plan">Plan end {new Date(editJob.planEnd).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true })}</div>}
+                                </td>
+                                {/* Execution time = qty × time per piece + setup time (without the overtime); time per piece can be changed */}
+                                <td className="px-1 py-2 whitespace-nowrap" title={`${edited.qty} × ${edited.cycleMin}m + ${editJob.baseSetup != null ? editJob.baseSetup : edited.setupMin}m setup`}>
+                                  <span className="inline-flex h-7 items-center rounded-md border border-indigo-100 bg-indigo-50 px-2 font-semibold text-indigo-700">{Math.round((edited.qty * edited.cycleMin + (editJob.baseSetup != null ? editJob.baseSetup : edited.setupMin)) * 100) / 100} min</span>
+                                </td>
+                                {/* Setup overtime: extra minutes for this setup — added to its time, so its end moves later */}
+                                <td className="px-1 py-2">
+                                  <div className="relative">
+                                    <input type="number" min="0" placeholder="0" title={editJob.baseSetup != null ? "Setup overtage (min) — added to this setup's time" : 'Loading the setup time…'} disabled={editJob.baseSetup == null}
+                                      className="h-7 w-full pl-2 pr-8 text-xs border border-amber-200 rounded-md bg-amber-50/60 focus:outline-none focus:ring-2 focus:ring-amber-200 focus:border-amber-400 disabled:opacity-50"
+                                      value={editJob.over} onChange={(e) => setEditJob({ ...editJob, over: e.target.value })} />
+                                    <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 pointer-events-none">min</span>
+                                  </div>
+                                </td>
+                                <td className="px-1 py-2">
+                                  <SearchSelect small listMax={170} value={editJob.machineId} onChange={(v) => setEditJob({ ...editJob, machineId: String(v) })} placeholder="—" options={machineOpts} />
+                                </td>
+                                <td className="px-1 py-2">
+                                  <div className="rounded-md border border-blue-300 bg-blue-50 px-1 py-1 [&>span]:flex-nowrap [&>span]:gap-0.5 [&_select]:h-7 [&_select]:text-[11px] [&_input]:h-7 [&_input]:text-[11px] [&_input]:px-1 [&_input[type=date]]:w-[108px]">
+                                    <DateTime12 value={editJob.startAt || (live ? toInputDt(live.start) : '')} onChange={(v) => setEditJob({ ...editJob, startAt: v })} />
+                                  </div>
+                                  <div className="mt-1 flex items-center gap-1 text-[11px] text-slate-600">
+                                    <Clock size={11} className="text-indigo-400" />
+                                    <span>ends <b className="text-indigo-800">{live ? dtLabel(live.end) : '—'}</b></span>
+                                    {startFix && <button className="ml-auto text-[10px] text-indigo-600 hover:underline" onClick={() => setEditJob({ ...editJob, startAt: '' })}>Auto start</button>}
+                                  </div>
+                                </td>
+                                <td />
+                              </tr>
+                              {/* setups added in this form */}
+                              {editJob.extra.map((x, i) => (
+                                <tr key={i} className="align-middle">
+                                  <td className="px-2 py-2">
+                                    <div className="flex items-center gap-1">
+                                      <span className="h-5 min-w-[1.4rem] px-1 flex items-center justify-center rounded bg-indigo-100 text-[10px] font-bold text-indigo-700">S{info.nextNo + i}</span>
+                                      <span className="font-semibold text-slate-800 truncate">Setup {info.nextNo + i}</span>
+                                    </div>
+                                    <div className="mt-0.5 text-[9px] text-indigo-600">new</div>
+                                  </td>
+                                  <td className="px-1 py-2 whitespace-nowrap">
+                                    <span className="inline-flex h-7 items-center rounded-md border border-indigo-100 bg-indigo-50 px-2 font-semibold text-indigo-700">{Math.round((tmps[i].setupMin + tmps[i].qty * tmps[i].cycleMin) * 100) / 100} min</span>
+                                  </td>
+                                  <td className="px-1 py-2 text-slate-300">—</td>
+                                  <td className="px-1 py-2 truncate text-slate-700">{machineName(edited.machineId)}</td>
+                                  <td className="px-1 py-2 text-[11px] text-slate-600">
+                                    <div className="flex items-center gap-1">
+                                      <Clock size={11} className="text-indigo-400" />
+                                      {previews[i] ? <span>{dtLabel(previews[i].start)} → <b className="text-indigo-800">{dtLabel(previews[i].end)}</b></span> : '—'}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 text-center">
+                                    <button className="p-1 text-slate-400 hover:text-rose-600" onClick={() => setEditJob({ ...editJob, extra: editJob.extra.filter((_, k) => k !== i) })} title="Remove setup"><Trash2 size={13} /></button>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        <div className="flex justify-between text-xs text-slate-700 bg-indigo-50/60 border border-indigo-100 rounded-md px-2.5 py-1.5">
+                          <span>Total <b className="text-indigo-700">{fmtDur(total)}</b>{tmps.length > 0 && <span className="text-slate-400"> ({[myTotal, ...tmps.map((t) => t.setupMin + t.qty * t.cycleMin)].map(fmtDur).join(' + ')})</span>}</span>
+                          {opName(opId) && <span>Operator <b>{opName(opId)}</b></span>}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-2 rounded-md bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-slate-600">
+                        <span>ℹ Starts <b>{live ? dtLabel(live.start) : '—'}</b> + {durHM(total)} = ends <b>{endAbs != null ? dtLabel(endAbs) : '—'}</b></span>
+                      </div>
+                      <div className="flex gap-2">
+                        <button className={`${btnGhost} flex-1`} onClick={() => setEditJob(null)}>Cancel</button>
+                        <button className={`${btnPrimary} flex-[2]`} disabled={!(edited.qty > 0) || clash.length > 0 || editJob.extra.some((x) => !(Number(x.cycle) > 0))} onClick={saveEdit}><Check size={14} /> Save changes</button>
+                      </div>
                     </div>
                   </div>
                 </Section>
