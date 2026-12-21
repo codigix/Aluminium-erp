@@ -882,7 +882,10 @@ const JobCard = () => {
         headers: { 'Authorization': `Bearer ${token}` }
       });
       if (response.ok) {
-        const data = await response.json();
+        const raw = await response.json();
+        // show the operations planned in Configure Work Order: BOM operations hidden there are not listed here
+        // (job cards marked plan_hidden_op by the server; display only)
+        const data = Array.isArray(raw) ? raw.filter(jc => !jc.plan_hidden_op) : raw;
         setJobCards(data);
         fetchLiveAllocations();
 

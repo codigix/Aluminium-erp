@@ -826,15 +826,27 @@ const deleteJob = async (id) => {
   return { success: true };
 };
 
-// Clears the machine queue: removes in-house jobs that are not finished yet (completed jobs are kept as history)
+// Clears the machine queue: removes ALL in-house jobs (finished ones too) of one machine or of every machine,
+// with their shift records, so the day plan starts empty again
 const resetQueue = async (machineId) => {
   const params = [];
-  let where = "execution_type = 'IN_HOUSE' AND status <> 'DONE'";
+  let where = "execution_type = 'IN_HOUSE'";
   if (machineId) {
     where += ' AND workstation_id = ?';
     params.push(machineId);
   }
-  const [result] = await pool.query(`DELETE FROM prod_schedule_jobs WHERE ${where}`, params);
+  const [jobs] = await pool.query(`SELECT id FROM prod_schedule_jobs WHERE ${where}`, params);
+  const ids = jobs.map((j) => j.id);
+  if (!ids.length) return { deleted: 0 };
+  // shift records of those jobs (tables may be missing on an old database)
+  for (const table of ['prod_job_shift_logs', 'prod_job_shift_operators']) {
+    try {
+      await pool.query(`DELETE FROM ${table} WHERE job_id IN (?)`, [ids]);
+    } catch (e) {
+      if (e.code !== 'ER_NO_SUCH_TABLE') throw e;
+    }
+  }
+  const [result] = await pool.query('DELETE FROM prod_schedule_jobs WHERE id IN (?)', [ids]);
   return { deleted: result.affectedRows };
 };
 /* ------------------------------------------------------------------ */

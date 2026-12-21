@@ -218,6 +218,18 @@ const runSchedule = (jobs, machines, shifts, downtimes, mode, baseDate, nowAbs =
   return result;
 };
 
+// Plan of a job that was given its own start time (not an urgent job): it starts at that time and runs its
+// planned minutes in the machine's working time — the time the user assigned is the plan, whatever was queued
+// on the machine when it was saved. null when the job has no assigned start.
+const planFromFixed = (j, shifts, downtimes, baseDate) => {
+  if (!j || j.isUrgent || !j.fixedStart) return null;
+  const from = absOf(baseDate, j.fixedStart);
+  if (!Number.isFinite(from)) return null;
+  const total = plannedMinOf(j);
+  const r = place(from, total, machineIntervals(shifts, downtimes, j.machineId, 'plan', baseDate));
+  return r.segs.length ? { start: r.start, end: r.end, segs: r.segs, dur: total } : null;
+};
+
 /* ------------------------------------------------------------------ */
 /* Small UI bits                                                      */
 /* ------------------------------------------------------------------ */
@@ -425,7 +437,8 @@ const SearchSelect = ({ value, onChange, options, placeholder = 'Select…', dis
           style={{ position: 'fixed', left: pos.left, width: pos.width, top: pos.top, bottom: pos.bottom, maxHeight: pos.maxH, zIndex: 9999 }}
           className="flex flex-col bg-white border border-slate-200 rounded-lg shadow-xl overflow-hidden text-xs"
         >
-          <div className="overflow-y-auto">
+          {/* flex-1 + min-h-0: the list scrolls inside the box (it was cut off by the box height) */}
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
             {!filtered.length && <div className="px-3 py-3 text-slate-400">No match</div>}
             {filtered.map((o, i) => {
               const header = o.group && o.group !== lastGroup ? <div key={`g${o.group}`} className="px-2 pt-1.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400 bg-slate-50">{o.group}</div> : null;
@@ -716,8 +729,9 @@ const ProductionScheduling = () => {
   const rows = useMemo(
     () =>
       inHouse.map((j) => {
-        // Plan = the baseline saved when the job was scheduled (never moves); older jobs use the live plan
-        let p =
+        // Plan = the start time assigned to the job (it is the plan); otherwise the baseline saved when the job was
+        // scheduled (never moves); older jobs use the live plan
+        let p = planFromFixed(j, shifts, downtimes, baseDate) || (
           j.baselineStart && j.baselineEnd
             ? (() => {
                 const s = absOf(baseDate, j.baselineStart);
@@ -726,7 +740,7 @@ const ProductionScheduling = () => {
               })()
             : j.isUrgent
               ? plan[j.id]
-              : planBase[j.id];
+              : planBase[j.id]);
         const a = actual[j.id];
         // Urgent jobs are planned interruptions: the plan shown for the other jobs on that machine includes them.
         //  - urgent jobs before the job push its plan later by their length
@@ -768,7 +782,7 @@ const ProductionScheduling = () => {
         const planned = plannedMinOf(j);
         return { ...j, planned, p, a, delay: a && p ? a.end - p.end : 0, shifted: a && p ? a.start - p.start : 0, actualDur: a ? a.dur : planned };
       }),
-    [inHouse, plan, planBase, actual, baseDate]
+    [inHouse, plan, planBase, actual, baseDate, shifts, downtimes]
   );
 
   // One-time repair for jobs put on hold before the worked part was recorded (0 minutes worked):
@@ -1181,9 +1195,13 @@ const ProductionScheduling = () => {
               setupMin: r.setup + r.over,
               cycleMin: r.cycle,
               qty: r.qty,
-              // Plan = how it looked when scheduled (never moves afterwards)
-              baselineStart: jobPreviews[i] ? absToDt(jobPreviews[i].start) : null,
-              baselineEnd: jobPreviews[i] ? absToDt(jobPreviews[i].end) : null,
+              // Plan = how it looked when scheduled (never moves afterwards); a job given its own start time
+              // is planned from that time
+              ...(() => {
+                const fixedPlan = urgentCtx ? null : planFromFixed({ machineId: r.machineId, qty: r.qty, setupMin: r.setup + r.over, cycleMin: r.cycle, fixedStart: rowFixed(r) }, shifts, downtimes, baseDate);
+                const pv = fixedPlan || jobPreviews[i];
+                return { baselineStart: pv ? absToDt(pv.start) : null, baselineEnd: pv ? absToDt(pv.end) : null };
+              })(),
               fixedStart: rowFixed(r),
               ...(urgentCtx ? { isUrgent: true, beforeJobId: urgentCtx.heldId } : {})
             }
@@ -1207,11 +1225,12 @@ const ProductionScheduling = () => {
     }, isOutsource ? 'Sent to vendor list' : urgentCtx ? 'Urgent job added — the running job is on hold and continues after it' : rowsEff.length > 1 ? `${rowsEff.length} setups added to schedule` : 'Job added to schedule');
 
   /* ----------------------------- job actions -------------------------- */
-  const queueJobs = inHouse.filter((j) => j.status !== 'DONE' && (machineFilter === 'ALL' || String(j.machineId) === String(machineFilter)));
+  // Reset clears every in-house job of the machine(s), finished ones too, so the plan starts empty
+  const queueJobs = (jobsAll || []).filter((j) => String(j.executionType || 'IN_HOUSE').toUpperCase() !== 'OUTSOURCE' && (machineFilter === 'ALL' || String(j.machineId) === String(machineFilter)));
   const queueCount = queueJobs.length;
   const resetQueue = () => {
     const where = machineFilter === 'ALL' ? 'all machines' : machineName(Number(machineFilter));
-    if (!window.confirm(`Delete ${queueCount} job(s) from the queue of ${where}?\nFinished jobs are kept. This cannot be undone.`)) return;
+    if (!window.confirm(`Delete ALL ${queueCount} job(s) of ${where}, finished jobs included?\nTheir shift records are deleted too. This cannot be undone.`)) return;
     setSelectedId(null);
     run(() => api('/jobs/reset-queue', { method: 'POST', body: { machineId: machineFilter === 'ALL' ? null : Number(machineFilter) } }), 'Queue reset');
   };
@@ -1350,7 +1369,9 @@ const ProductionScheduling = () => {
     const res = runSchedule(list, machines, shifts, downtimes, 'actual', baseDate, nowAbs);
     const live = res[er.id];
     const previews = tmps.map((t) => res[t.id]);
-    const planned = runSchedule(er.isUrgent ? list : list.filter((j) => !j.isUrgent), machines, shifts, downtimes, 'plan', baseDate)[er.id];
+    // a job given its own start time is planned from that time; otherwise from the machine queue
+    const planned = planFromFixed(edited, shifts, downtimes, baseDate)
+      || runSchedule(er.isUrgent ? list : list.filter((j) => !j.isUrgent), machines, shifts, downtimes, 'plan', baseDate)[er.id];
     return { edited, startFix, live, planned, previews, tmps };
   };
   const saveEdit = () => {
@@ -1891,10 +1912,19 @@ const ProductionScheduling = () => {
             value={asmId}
             onChange={pickAssembly}
             placeholder={loading ? 'Loading…' : asmList.length ? 'Select assembly… (type to search)' : 'No open work orders'}
-            options={asmList.map((w) => {
-              const n = partsOf(w.id).length;
-              return { value: w.id, label: `${w.part}${w.name ? ` — ${w.name}` : ''} • ${w.woNumber} • Qty ${w.qty}${n ? ` • ${n} part${n > 1 ? 's' : ''}` : ''}` };
-            })}
+            options={(() => {
+              // grouped: assemblies (work orders with parts) first, then single parts (display only)
+              const all = asmList.map((w) => {
+                const n = partsOf(w.id).length;
+                return { value: w.id, n, label: `${w.part}${w.name ? ` — ${w.name}` : ''} • ${w.woNumber} • Qty ${w.qty}${n ? ` • ${n} part${n > 1 ? 's' : ''}` : ''}` };
+              });
+              const asms = all.filter((o) => o.n > 0);
+              const parts = all.filter((o) => o.n === 0);
+              return [
+                ...asms.map(({ n, ...o }) => ({ ...o, group: `Assembly (${asms.length})` })),
+                ...parts.map(({ n, ...o }) => ({ ...o, group: `Part (${parts.length})` }))
+              ];
+            })()}
           />
         </label>
         {selAsm && asmParts.length > 0 && (
@@ -1906,7 +1936,7 @@ const ProductionScheduling = () => {
             options={[
               { value: selAsm.id, group: 'Assembly', label: `The assembly itself — ${selAsm.part} • ${selAsm.woNumber} • Qty ${selAsm.qty}` },
               ...[
-                ['NONE', 'To plan'],
+                ['NONE', 'Part'],
                 ['PLANNED', 'Planned — not started'],
                 ['IN_PROGRESS', 'In progress'],
                 ['COMPLETED', 'Completed']

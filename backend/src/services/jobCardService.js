@@ -229,6 +229,32 @@ const listJobCards = async () => {
     }
   }
 
+  // plan_hidden_op (display only, Job Card page): when Configure Work Order has operations added for this item,
+  // only those operations (and their setups, plus Shipment) are shown there; BOM operations of that item are marked
+  // hidden here. Items with no added operations keep all their job cards. Nothing is changed in the data.
+  if (planIds.length > 0) {
+    let added = [];
+    try {
+      [added] = await pool.query(
+        'SELECT plan_id, operation_name, source_item FROM production_plan_op_overrides WHERE op_ref IS NULL AND plan_id IN (?)',
+        [planIds]
+      );
+    } catch (e) {
+      if (e.code !== 'ER_NO_SUCH_TABLE') throw e;
+    }
+    const baseOf = (n) => String(n || '').replace(/\s*·\s*Setup\s+\d+\s*$/i, '').trim().toLowerCase();
+    const norm = (v) => String(v || '').trim().toLowerCase();
+    for (const row of rows) {
+      if (!row.plan_id) continue;
+      const mine = added.filter((a) => Number(a.plan_id) === Number(row.plan_id)
+        && [norm(row.item_code), norm(row.drawing_no)].filter(Boolean).includes(norm(a.source_item)));
+      if (!mine.length) continue;
+      const opBase = baseOf(row.operation_name);
+      const isShipment = opBase === 'shipment' || opBase === 'dispatch';
+      row.plan_hidden_op = !isShipment && !mine.some((a) => baseOf(a.operation_name) === opBase);
+    }
+  }
+
   return rows;
 };
 
