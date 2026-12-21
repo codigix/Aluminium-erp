@@ -113,12 +113,42 @@ const assertPlanHasNoWorkOrders = async (planId) => {
   }
 };
 
+// True when the plan's goods are dispatched / shipped: a shipment of one of its work orders' job cards is dispatched
+// or later, or its Shipment / Dispatch job card is completed. Until then the plan's operations can still be edited.
+const isPlanShipped = async (planId) => {
+  const [[jc]] = await pool.query(
+    `SELECT COUNT(*) n FROM job_cards jc JOIN work_orders wo ON wo.id = jc.work_order_id
+     WHERE wo.plan_id = ? AND LOWER(TRIM(jc.operation_name)) IN ('shipment', 'dispatch') AND UPPER(jc.status) = 'COMPLETED'`,
+    [planId]
+  );
+  if (Number(jc.n) > 0) return true;
+  try {
+    const [[sh]] = await pool.query(
+      `SELECT COUNT(*) n FROM shipment_orders s
+       JOIN job_cards jc ON jc.id = s.job_card_id
+       JOIN work_orders wo ON wo.id = jc.work_order_id
+       WHERE wo.plan_id = ? AND s.status IN ('DISPATCHED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CLOSED')`,
+      [planId]
+    );
+    return Number(sh.n) > 0;
+  } catch (e) {
+    if (e.code === 'ER_NO_SUCH_TABLE' || e.code === 'ER_BAD_FIELD_ERROR') return false;
+    throw e;
+  }
+};
+
+const assertPlanNotShipped = async (planId) => {
+  if (await isPlanShipped(planId)) {
+    const err = new Error('This plan is already dispatched / shipped — its operations can no longer be changed.');
+    err.statusCode = 400;
+    throw err;
+  }
+};
+
 // Save an edit (data.op_ref = 'BOM:..' / 'PPO:..') or add an operation (no op_ref) for this plan only
 const savePlanOperation = async (planId, data = {}) => {
-  // after work orders exist, a new row may still be added (a new operation for any part / the assembly, or a new
-  // Plan 2, 3 … of an added operation); editing existing operations stays locked
-  const isNewRow = !data.op_ref;
-  if (!isNewRow) await assertPlanHasNoWorkOrders(planId);
+  // operations can be added and edited also after work orders exist, until the plan is dispatched / shipped
+  await assertPlanNotShipped(planId);
   const name = String(data.operation_name || '').trim();
   if (!name) { const e = new Error('Operation name is required'); e.statusCode = 400; throw e; }
   const num = (v) => (v === '' || v === null || v === undefined || !Number.isFinite(parseFloat(v)) ? 0 : Math.max(0, parseFloat(v)));
@@ -162,7 +192,7 @@ const savePlanOperation = async (planId, data = {}) => {
 
 // Remove an added operation, or undo an edit (back to the BOM values)
 const removePlanOperationOverride = async (planId, overrideId) => {
-  await assertPlanHasNoWorkOrders(planId);
+  await assertPlanNotShipped(planId);
   await pool.query('DELETE FROM production_plan_op_overrides WHERE plan_id = ? AND id = ?', [planId, overrideId]);
 };
 
@@ -562,6 +592,9 @@ const getProductionPlanById = async (id) => {
     const name = it.description || it.item_description || it.item_name || '';
     if (code && name && !plan.item_names[code]) plan.item_names[code] = name;
   });
+
+  // Configure Work Order: operations stay editable until the plan is dispatched / shipped
+  plan.shipment_done = await isPlanShipped(id);
 
   return plan;
 };

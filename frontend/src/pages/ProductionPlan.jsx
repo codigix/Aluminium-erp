@@ -5485,9 +5485,9 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                     className="h-8 px-1.5 border border-slate-300 rounded text-xs text-slate-900 bg-white"
                   />
                 </label>
-                {/* always shown: operations can be added for any part / the assembly, also after work orders exist
-                    (editing or removing saved operations stays locked once work orders exist) */}
-                {selectedPlanConfig && (
+                {/* shown until the plan is dispatched / shipped: operations can be added for any part / the assembly,
+                    also after work orders exist */}
+                {selectedPlanConfig && !selectedPlanConfig.shipment_done && (
                   <button
                     type="button"
                     onClick={startAddOperation}
@@ -6029,8 +6029,9 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                       </td>
                     </tr>
                   );
-                  const canEdit = selectedPlanConfig?.wo_count === 0;
-                  // after the work order exists the Action column stays only for "Create Additional Plan" (edit / remove stay locked)
+                  // operations can be edited / removed also after work orders exist, until the plan is dispatched / shipped
+                  const canEdit = !selectedPlanConfig?.shipment_done;
+                  // after dispatch / shipment the Action column stays only for "Create Additional Plan" (edit / remove locked)
                   const showActions = canEdit || (selectedPlanConfig?.operations || []).some((o) => o.plan_added);
                   // Operation numbers: 1, 2, 3 ... (a grouped operation counts once; its setups are S1, S2 ...; Shipment has none)
                   const opNoByIdx = (() => {
