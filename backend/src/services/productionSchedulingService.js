@@ -346,7 +346,7 @@ const planDt = (v) => {
 };
 
 const getWorkOrderSetups = async (workOrderId) => {
-  const [wos] = await pool.query('SELECT id, plan_id, item_code, source_fg FROM work_orders WHERE id = ?', [workOrderId]);
+  const [wos] = await pool.query('SELECT id, plan_id, item_code, source_fg, parent_wo_id FROM work_orders WHERE id = ?', [workOrderId]);
   if (!wos.length) throw fail('Work order not found', 404);
   const wo = wos[0];
 
@@ -357,7 +357,18 @@ const getWorkOrderSetups = async (workOrderId) => {
   // Operations saved on the production plan, used for setup / cycle times and the workstation, matched by name.
   // Edited operations live in production_plan_op_overrides and take priority over production_plan_operations.
   const codes = [normCode(wo.item_code), normCode(wo.source_fg)].filter(Boolean);
-  const forThisItem = (rows) => {
+  // Part-wise: a part / sub-assembly work order (it has a parent work order) uses only the operations of its own
+  // part code; any work order never takes the operations of another item that has its own work order in the plan
+  // (SEWGRAP must not get SEWHRAV's operations, the assembly must not get its parts' operations)
+  const isChildWo = !!wo.parent_wo_id;
+  let otherCodes = new Set();
+  if (wo.plan_id) {
+    const [planWos] = await pool.query('SELECT item_code FROM work_orders WHERE plan_id = ?', [wo.plan_id]);
+    otherCodes = new Set(planWos.map((w) => normCode(w.item_code)).filter((c) => c && c !== normCode(wo.item_code)));
+  }
+  const forThisItem = (allRows) => {
+    const rows = allRows.filter((o) => !otherCodes.has(normCode(o.source_item)));
+    if (isChildWo) return rows.filter((o) => normCode(o.source_item) === normCode(wo.item_code));
     const specific = rows.filter((o) => codes.includes(normCode(o.source_item)));
     const generic = rows.filter((o) => !normCode(o.source_item) || normCode(o.source_item) === 'MAIN ITEM');
     return specific.length
@@ -560,7 +571,10 @@ const getWorkOrderSetups = async (workOrderId) => {
   const addedBases = new Set(
     forThisItem(overridesAll).map((o) => String(o.operation_name || '').replace(SETUP_RE, '').trim().toLowerCase()).filter(Boolean)
   );
-  const isPlannedOp = (name) => !addedBases.size || addedBases.has(String(name || '').replace(SETUP_RE, '').trim().toLowerCase());
+  // when the plan has operations added in Configure Work Order but none for this item, this item has nothing to plan
+  // (its job cards copied from another part's operations are not offered)
+  const planHasAdded = overridesAll.length > 0;
+  const isPlannedOp = (name) => (planHasAdded ? addedBases.has(String(name || '').replace(SETUP_RE, '').trim().toLowerCase()) : true);
 
   const seen = new Set();
   return raw

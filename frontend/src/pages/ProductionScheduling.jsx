@@ -1965,7 +1965,8 @@ const ProductionScheduling = () => {
             }}
             placeholder={loading ? 'Loading…' : asmList.length ? 'Select assembly… (type to search)' : 'No open work orders'}
             options={(() => {
-              // grouped: assemblies (work orders with parts) first, each followed by its parts; then single parts
+              // grouped: assemblies (work orders with parts) first, then single main parts. The sub-parts of an
+              // assembly are not listed here: they are picked in "Part of this assembly" below
               const all = asmList.map((w) => {
                 const n = partsOf(w.id).length;
                 return { value: w.id, n, label: `${w.part}${w.name ? ` — ${w.name}` : ''} • ${w.woNumber} • Qty ${w.qty}${n ? ` • ${n} part${n > 1 ? 's' : ''}` : ''}` };
@@ -1973,14 +1974,7 @@ const ProductionScheduling = () => {
               const asms = all.filter((o) => o.n > 0);
               const parts = all.filter((o) => o.n === 0);
               return [
-                ...asms.flatMap(({ n, ...o }) => [
-                  { ...o, group: `Assembly (${asms.length})` },
-                  ...partsOf(o.value).map((p) => ({
-                    value: `part:${p.id}`,
-                    group: `Assembly (${asms.length})`,
-                    label: `    ↳ ${p.part}${p.name ? ` — ${p.name}` : ''} • ${p.woNumber} • Qty ${p.qty}`
-                  }))
-                ]),
+                ...asms.map(({ n, ...o }) => ({ ...o, group: `Assembly (${asms.length})` })),
                 ...parts.map(({ n, ...o }) => ({ ...o, group: `Part (${parts.length})` }))
               ];
             })()}
