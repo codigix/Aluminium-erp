@@ -141,6 +141,52 @@ const TimePicker = ({ value, ampmValue, onTimeChange, onAMPMChange, label, small
   );
 };
 
+// ---- Job Card tracking (display only): one effective status per operation, from the job card, Production
+// Scheduling (schedSync) and the subcontract challans / inward QC. Nothing is written back. ----
+const isShipmentName = (jc) => {
+  const n = String(jc?.operation_name || '').trim().toLowerCase();
+  return n === 'shipment' || n === 'dispatch' || String(jc?.operation_type || '').toLowerCase() === 'dispatch';
+};
+// Configure Work Order's process type wins; else the job card's own mode / an existing challan
+const isSubOp = (jc) => {
+  if (!jc || isShipmentName(jc)) return false;
+  if (jc.plan_process_type) return /sub|out/i.test(String(jc.plan_process_type));
+  return /sub|out/i.test(String(jc.execution_type || jc.execution_mode || '')) || !!jc.outward_challan_id;
+};
+const EFF_STATUS = {
+  COMPLETED: { label: 'Completed', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200', dot: 'bg-emerald-500' },
+  RUNNING: { label: 'In Progress', cls: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-amber-500' },
+  HOLD: { label: 'On Hold', cls: 'bg-orange-50 text-orange-700 border-orange-200', dot: 'bg-orange-500' },
+  SCHEDULED: { label: 'Scheduled', cls: 'bg-blue-50 text-blue-700 border-blue-200', dot: 'bg-blue-500' },
+  AT_VENDOR: { label: 'At Vendor', cls: 'bg-purple-50 text-purple-700 border-purple-200', dot: 'bg-purple-500' },
+  QC_PENDING: { label: 'Received – QC Pending', cls: 'bg-sky-50 text-sky-700 border-sky-200', dot: 'bg-sky-500' },
+  PENDING: { label: 'Pending', cls: 'bg-slate-50 text-slate-600 border-slate-200', dot: 'bg-slate-300' }
+};
+const effStatusOf = (jc, sync) => {
+  if (!jc) return 'PENDING';
+  if (String(jc.status || '').toUpperCase() === 'COMPLETED') return 'COMPLETED';
+  const s = sync ? sync[jc.id] : null;
+  if (isSubOp(jc)) {
+    const planned = parseFloat(jc.planned_qty) || 0;
+    const sent = parseFloat(jc.challan_sent_qty ?? jc.dispatch_qty) || 0;
+    const recv = parseFloat(jc.challan_received_qty) || 0;
+    const acc = parseFloat(jc.inward_qc_accepted_qty) || 0;
+    if (planned > 0 && acc >= planned && !jc.inward_qc_pending) return 'COMPLETED';
+    if (recv > 0 && (jc.inward_qc_pending || acc < recv)) return 'QC_PENDING';
+    if (sent > recv) return 'AT_VENDOR';
+    if (recv > 0) return 'RUNNING'; // part received back, the rest not sent yet
+    return 'PENDING';
+  }
+  if (s?.status === 'DONE') return 'COMPLETED';
+  if (s?.status === 'RUNNING') return 'RUNNING';
+  if (s?.status === 'HOLD') return 'HOLD';
+  if (s) return 'SCHEDULED';
+  if (String(jc.status || '').toUpperCase() === 'IN_PROGRESS') return 'RUNNING';
+  return 'PENDING';
+};
+// Shipment / Dispatch always last (display order only; step numbers are not changed)
+const shipmentLast = (a, b) => (isShipmentName(a) ? 1 : 0) - (isShipmentName(b) ? 1 : 0);
+
 const JobCard = () => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -1235,6 +1281,12 @@ const JobCard = () => {
     return acc;
   }, [filteredJobCards, workOrders, searchQuery]);
 
+  // What Production Scheduling has recorded per job card (view only, refreshed every 30 s)
+  const [schedSync, setSchedSync] = useState({});
+  const [schedSyncError, setSchedSyncError] = useState('');
+  // operation-state filter of the drawing-wise view (effective status, see effStatusOf)
+  const [opStateFilter, setOpStateFilter] = useState('ALL');
+
   // ---- Drawing-wise view: Production Plan → Assembly drawing → child Part drawings → operations ----
   const getDrawingKind = (row) => {
     const sourceType = (row.source_type || '').toUpperCase();
@@ -1292,7 +1344,9 @@ const JobCard = () => {
 
     plans.forEach(plan => {
       const wos = plan.woOrder.map(id => plan.woMap[id]);
-      wos.forEach(wo => wo.cards.sort((a, b) =>
+      // display order: done → running / at vendor → scheduled → pending (each by step no.), Shipment always last
+      const rank = (c) => ({ COMPLETED: 0, RUNNING: 1, HOLD: 1, AT_VENDOR: 1, QC_PENDING: 1, SCHEDULED: 2 }[effStatusOf(c, schedSync)] ?? 3);
+      wos.forEach(wo => wo.cards.sort((a, b) => shipmentLast(a, b) || (rank(a) - rank(b)) ||
         (parseInt(a.sequence_no || a.operation_sequence || 0) - parseInt(b.sequence_no || b.operation_sequence || 0)) || ((Number(a.id) || 0) - (Number(b.id) || 0))));
       const assemblies = wos.filter(w => w.kind === 'ASSEMBLY');
       const norm = (v) => String(v || '').trim().toUpperCase();
@@ -1313,10 +1367,10 @@ const JobCard = () => {
       plan.assemblyCount = assemblies.length;
       plan.partCount = wos.length - assemblies.length;
       plan.opCount = wos.reduce((s, w) => s + w.cards.length, 0);
-      plan.doneCount = wos.reduce((s, w) => s + w.cards.filter(c => c.status === 'COMPLETED').length, 0);
+      plan.doneCount = wos.reduce((s, w) => s + w.cards.filter(c => effStatusOf(c, schedSync) === 'COMPLETED').length, 0);
     });
     return plans;
-  }, [filteredJobCards]);
+  }, [filteredJobCards, schedSync]);
 
   const [jcTreeExpanded, setJcTreeExpanded] = useState(() => new Set());
   const [jcTreeCollapsedPlans, setJcTreeCollapsedPlans] = useState(() => new Set());
@@ -1328,9 +1382,11 @@ const JobCard = () => {
     const allowedSourceTypes = ['FG', 'SA', 'SFG', 'Sub Assembly', 'Finished Goods', 'PART', 'Part'];
     const filteredBySource = jobCards.filter(jc => allowedSourceTypes.includes(jc.source_type));
     const total = filteredBySource.length;
-    const inProduction = filteredBySource.filter(jc => jc.status === 'IN_PROGRESS').length;
-    const completed = filteredBySource.filter(jc => jc.status === 'COMPLETED').length;
-    const activeWOs = new Set(filteredBySource.filter(jc => jc.status !== 'COMPLETED').map(jc => jc.work_order_id)).size;
+    // counted on the effective status (job card + Production Scheduling + subcontract challans)
+    const eff = (jc) => effStatusOf(jc, schedSync);
+    const inProduction = filteredBySource.filter(jc => ['RUNNING', 'HOLD', 'AT_VENDOR', 'QC_PENDING'].includes(eff(jc))).length;
+    const completed = filteredBySource.filter(jc => eff(jc) === 'COMPLETED').length;
+    const activeWOs = new Set(filteredBySource.filter(jc => eff(jc) !== 'COMPLETED').map(jc => jc.work_order_id)).size;
     const totalEfficiency = filteredBySource.length > 0
       ? Math.round(filteredBySource.reduce((acc, jc) => acc + calculateEfficiency(jc), 0) / filteredBySource.length)
       : 0;
@@ -1341,7 +1397,7 @@ const JobCard = () => {
       { label: 'Completed', value: completed, subValue: '+5% Finalized Today', icon: CheckCircle, color: 'emerald' },
       { label: 'Efficiency', value: `${totalEfficiency}%`, subValue: 'Completion Rate', icon: TrendingUp, color: 'purple' }
     ];
-  }, [jobCards]);
+  }, [jobCards, schedSync]);
 
   const [isProgressModalOpen, setIsProgressModalOpen] = useState(false);
   const [showProductionEntry, setShowProductionEntry] = useState(false);
@@ -1358,9 +1414,7 @@ const JobCard = () => {
   const [viewTab, setViewTab] = useState('timeline');
   const [viewingJobCard, setViewingJobCard] = useState(null);
 
-  // What Production Scheduling has recorded per job card (view only, refreshed every 15 s)
-  const [schedSync, setSchedSync] = useState({});
-  const [schedSyncError, setSchedSyncError] = useState('');
+  // (schedSync / schedSyncError state is declared above the drawing tree, which uses it)
   useEffect(() => {
     let alive = true;
     const loadSync = async () => {
@@ -1379,8 +1433,20 @@ const JobCard = () => {
         if (alive) setSchedSyncError('no connection');
       }
     };
+    // the job card list itself is reloaded quietly on the same timer (no spinner, open rows stay open),
+    // so challans / QC / status changes made elsewhere show up without a manual refresh
+    const reloadCards = async () => {
+      if (document.hidden) return;
+      try {
+        const token = localStorage.getItem('authToken');
+        const res = await fetch(`${API_BASE}/job-cards`, { headers: { Authorization: `Bearer ${token}` } });
+        if (!alive || !res.ok) return;
+        const raw = await res.json();
+        if (Array.isArray(raw)) setJobCards(raw.filter(jc => !jc.plan_hidden_op));
+      } catch { /* next tick tries again */ }
+    };
     loadSync();
-    const timer = setInterval(loadSync, 30000);
+    const timer = setInterval(() => { loadSync(); reloadCards(); }, 30000);
     return () => { alive = false; clearInterval(timer); };
   }, []);
 
@@ -7168,7 +7234,7 @@ const JobCard = () => {
       render: (val, row) => (
         <div className="flex items-center gap-2">
           <span className="flex items-center justify-center w-6 h-6 rounded-full bg-indigo-50 text-[11px] font-semibold text-indigo-700 border border-indigo-100 shrink-0">
-            {row.sequence_no || row.operation_sequence || '-'}
+            {row.display_seq || row.sequence_no || row.operation_sequence || '-'}
           </span>
           <span className="text-xs font-semibold text-indigo-600 whitespace-nowrap">{val}</span>
         </div>
@@ -7180,27 +7246,35 @@ const JobCard = () => {
       width: '13%',
       className: 'pl-4',
       render: (val, row) => {
-        const isSub = row.execution_type === 'Outsource' || row.execution_type === 'Subcontract' || row.execution_type === 'Sub-Contract' || row.outward_challan_id;
+        // effective status: job card + Production Scheduling + subcontract challans / inward QC (display only)
+        const sub = isSubOp(row);
         const [modeText, modeCls] = isShipmentOp(row)
           ? ['Dispatch', 'bg-emerald-50 text-emerald-700 border-emerald-200']
-          : (isSub ? ['Outsource', 'bg-amber-50 text-amber-700 border-amber-200'] : ['In-house', 'bg-blue-50 text-blue-700 border-blue-200']);
-        // status from Production Scheduling (shown while the job card itself is still Pending)
-        const schedStatus = row.status === 'PENDING' || !row.status ? schedSync[row.id]?.status : null;
-        const [statusText, statusCls] = row.is_assembly_waiting
-          ? ['Waiting for Components', 'bg-rose-50 text-rose-600 border-rose-200']
-          : schedStatus === 'RUNNING' ? ['Running', 'bg-emerald-50 text-emerald-700 border-emerald-200']
-          : schedStatus === 'HOLD' ? ['On Hold', 'bg-amber-50 text-amber-700 border-amber-200']
-          : schedStatus === 'DONE' ? ['Completed', 'bg-emerald-50 text-emerald-700 border-emerald-200']
-          : row.status === 'IN_PROGRESS' ? ['In-Progress', 'bg-amber-50 text-amber-700 border-amber-200']
-            : row.status === 'COMPLETED' ? ['Completed', 'bg-emerald-50 text-emerald-700 border-emerald-200']
-              : [row.status ? row.status.charAt(0) + row.status.slice(1).toLowerCase().replace(/_/g, ' ') : 'Pending', 'bg-slate-50 text-slate-600 border-slate-200'];
+          : (sub ? ['Outsource', 'bg-purple-50 text-purple-700 border-purple-200'] : ['In-house', 'bg-blue-50 text-blue-700 border-blue-200']);
+        const eff = effStatusOf(row, schedSync);
+        const st = row.is_assembly_waiting && eff === 'PENDING'
+          ? { label: 'Waiting for Components', cls: 'text-rose-600' }
+          : EFF_STATUS[eff];
+        const sc = schedSync[row.id];
         return (
           <div className="flex flex-col gap-1">
             <span className="text-xs font-semibold text-slate-900 leading-tight">{val}</span>
             <div className="flex flex-wrap items-center gap-1">
-              <span className={`text-[11px] font-bold ${statusCls.split(' ').filter((c) => c.startsWith('text-')).join(' ')}`}>{statusText}</span>
+              <span className={`text-[11px] font-bold ${st.cls.split(' ').filter((c) => c.startsWith('text-')).join(' ')}`}>{st.label}</span>
               <span className={`text-[10px] px-1.5 py-0.5 rounded border ${modeCls}`}>{modeText}</span>
             </div>
+            {sub && (
+              <span className="text-[10px] text-slate-500 leading-tight">
+                Sent <b className="text-purple-700">{parseFloat(row.challan_sent_qty || 0)}</b>
+                {' · '}Received <b className="text-sky-700">{parseFloat(row.challan_received_qty || 0)}</b>
+                {' · '}QC OK <b className="text-emerald-700">{parseFloat(row.inward_qc_accepted_qty || 0)}</b>
+              </span>
+            )}
+            {!sub && eff === 'SCHEDULED' && sc?.plannedStart && (
+              <span className="text-[10px] text-blue-600 leading-tight">
+                {formatDateTimeShort(sc.plannedStart)}{sc.plannedEnd ? ` → ${formatDateTimeShort(sc.plannedEnd)}` : ''}
+              </span>
+            )}
           </div>
         );
       }
@@ -7219,8 +7293,42 @@ const JobCard = () => {
         </div>
       )
     },
-    { ...jcColByKey.workstation_name, width: '14%' },
-    { ...jcColByKey.operator_name, label: 'Assignee', width: '18%' },
+    {
+      ...jcColByKey.workstation_name,
+      width: '14%',
+      // machine: the job card's own, else the one allocated in Production Scheduling; vendor for Sub-Contract
+      render: (val, row) => {
+        if (isShipmentOp(row)) return <span className="text-xs text-slate-400">—</span>;
+        if (isSubOp(row)) return (
+          <div className="flex flex-col">
+            <span className="text-xs text-purple-700 font-medium">Vendor</span>
+            <span className="text-[10px] text-slate-500 truncate">{row.subcontractor_name || row.vendor_name || 'Subcontractor'}</span>
+          </div>
+        );
+        if (val || (schedSync[row.id]?.machines || []).length) {
+          return jcColByKey.workstation_name?.render ? jcColByKey.workstation_name.render(val, row) : <span className="text-xs">{val || schedSync[row.id].machines.join(', ')}</span>;
+        }
+        return <span className="text-xs text-slate-400 italic">Not Scheduled</span>;
+      }
+    },
+    {
+      ...jcColByKey.operator_name,
+      label: 'Assignee',
+      width: '18%',
+      // operator: the job card's own, else the one allocated in Production Scheduling; subcontractor for Sub-Contract
+      render: (val, row) => {
+        if (isSubOp(row)) return (
+          <div className="flex items-center gap-2">
+            <div className="w-5 h-5 rounded bg-purple-50 flex items-center justify-center text-purple-500"><User size={10} /></div>
+            <span className="text-xs text-slate-700 font-medium">{row.subcontractor_name || row.vendor_name || 'Subcontractor'}</span>
+          </div>
+        );
+        if (!isShipmentOp(row) && !val && !(schedSync[row.id]?.operators || []).length) {
+          return <span className="text-xs text-slate-400 italic">Not Scheduled</span>;
+        }
+        return jcColByKey.operator_name?.render ? jcColByKey.operator_name.render(val, row) : <span className="text-xs">{val || (schedSync[row.id]?.operators || []).join(', ') || '—'}</span>;
+      }
+    },
     { ...jcColByKey.actions, width: '14%', className: 'text-right [&>div]:flex-wrap [&>div]:gap-y-1' }
   ].filter(c => c && c.key);
 
@@ -7230,18 +7338,46 @@ const JobCard = () => {
         : 'bg-rose-50 text-rose-600 border-rose-200'
   );
 
+  // cards are already in display order (Shipment last); every count uses the effective status
   const drawingSummary = (wo) => {
+    const eff = (c) => effStatusOf(c, schedSync);
     const total = wo.cards.length;
-    const done = wo.cards.filter(c => c.status === 'COMPLETED').length;
-    const running = wo.cards.find(c => c.status === 'IN_PROGRESS');
+    const done = wo.cards.filter(c => eff(c) === 'COMPLETED').length;
+    const active = wo.cards.find(c => ['RUNNING', 'HOLD', 'AT_VENDOR', 'QC_PENDING'].includes(eff(c)));
     const waiting = wo.cards.some(c => c.is_assembly_waiting);
-    const current = running || wo.cards.find(c => c.status !== 'COMPLETED');
+    // Current Operation: the first operation not completed (Shipment only once everything before it is done)
+    const current = wo.cards.find(c => eff(c) !== 'COMPLETED');
+    const currentEff = current ? eff(current) : null;
     let status = 'Pending', cls = 'text-slate-500 bg-slate-50 border-slate-200';
     if (total && done === total) { status = 'Completed'; cls = 'text-emerald-700 bg-emerald-50 border-emerald-200'; }
-    else if (waiting && !running) { status = 'Waiting for Components'; cls = 'text-rose-600 bg-rose-50 border-rose-200'; }
-    else if (running || done > 0) { status = 'In-Progress'; cls = 'text-amber-700 bg-amber-50 border-amber-200'; }
-    return { total, done, pct: total ? Math.round((done / total) * 100) : 0, current, status, cls };
+    else if (waiting && !active && !done) { status = 'Waiting for Components'; cls = 'text-rose-600 bg-rose-50 border-rose-200'; }
+    else if (active || done > 0) { status = 'In-Progress'; cls = 'text-amber-700 bg-amber-50 border-amber-200'; }
+    else if (wo.cards.some(c => eff(c) === 'SCHEDULED')) { status = 'Scheduled'; cls = 'text-blue-700 bg-blue-50 border-blue-200'; }
+    return { total, done, pct: total ? Math.round((done / total) * 100) : 0, current, currentEff, status, cls };
   };
+
+  // step tracker of one drawing: Work Order → each operation (its setups together) → Shipment
+  const drawingSteps = (wo) => {
+    const baseOf = (n) => String(n || '').replace(/\s*·\s*Setup\s+\d+\s*$/i, '').trim();
+    const steps = [];
+    wo.cards.forEach(c => {
+      const b = baseOf(c.operation_name);
+      let st = steps.find(s => s.name.toLowerCase() === b.toLowerCase());
+      if (!st) { st = { name: b, cards: [], sub: isSubOp(c) }; steps.push(st); }
+      st.cards.push(c);
+    });
+    let currentFound = false;
+    return steps.map(s => {
+      const allDone = s.cards.every(c => effStatusOf(c, schedSync) === 'COMPLETED');
+      let state = allDone ? 'done' : 'todo';
+      if (!allDone && !currentFound) { state = 'current'; currentFound = true; }
+      return { ...s, state };
+    });
+  };
+
+  // operation-state filter: a drawing stays when it (or a child drawing) has an operation in that state
+  const cardMatchesFilter = (c) => opStateFilter === 'ALL' || effStatusOf(c, schedSync) === opStateFilter;
+  const nodeMatchesFilter = (wo) => wo.cards.some(cardMatchesFilter) || wo.children.some(nodeMatchesFilter);
 
   const toggleJcTree = (key) => setJcTreeExpanded(prev => {
     const next = new Set(prev);
@@ -7261,8 +7397,15 @@ const JobCard = () => {
   };
 
   const renderDrawingNode = (wo, depth) => {
-    const open = !!searchQuery || jcTreeExpanded.has(wo.key);
+    const filtering = opStateFilter !== 'ALL';
+    if (filtering && !nodeMatchesFilter(wo)) return null;
+    const open = !!searchQuery || filtering || jcTreeExpanded.has(wo.key);
     const s = drawingSummary(wo);
+    const steps = drawingSteps(wo);
+    // No. shown = position in the display order (1, 2 … Shipment last), not the stored step number
+    const visibleCards = wo.cards
+      .map((c, i) => ({ ...c, display_seq: i + 1 }))
+      .filter(cardMatchesFilter);
     const childCount = wo.children.length;
     return (
       <div key={wo.key} className={depth > 0 ? 'ml-6 border-l-2 border-indigo-100 pl-3' : ''}>
@@ -7298,14 +7441,41 @@ const JobCard = () => {
           </div>
           <div className="flex flex-col text-[11px] w-[170px] min-w-0">
             <span className="text-slate-400 text-[10px]">Current Operation</span>
-            <span className="text-slate-800 truncate">{s.current ? s.current.operation_name : '—'}</span>
+            <span className="text-slate-800 truncate" title={s.current?.operation_name || ''}>{s.current ? s.current.operation_name : '—'}</span>
+            {s.current && (
+              <span className={`mt-0.5 self-start text-[9px] font-semibold px-1.5 py-px rounded border ${EFF_STATUS[s.currentEff]?.cls || ''}`}>
+                {EFF_STATUS[s.currentEff]?.label}
+              </span>
+            )}
           </div>
           <span className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${s.cls}`}>{s.status}</span>
+          {/* step tracker: Work Order → operations → Shipment (green done, amber current, grey pending) */}
+          {steps.length > 0 && (
+            <div className="basis-full flex flex-wrap items-center gap-1 pl-6 text-[10px]">
+              <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-full border bg-emerald-50 text-emerald-700 border-emerald-200">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />Work Order
+              </span>
+              {steps.map((st, i) => (
+                <React.Fragment key={st.name + i}>
+                  <ChevronRight className="w-3 h-3 text-slate-300" />
+                  <span
+                    title={`${st.name}${st.sub ? ' (subcontract)' : ''} — ${st.state === 'done' ? 'completed' : st.state === 'current' ? 'current' : 'pending'}`}
+                    className={`flex items-center gap-1 px-1.5 py-0.5 rounded-full border ${st.state === 'done'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : st.state === 'current' ? 'bg-amber-50 text-amber-800 border-amber-300 font-semibold' : 'bg-slate-50 text-slate-400 border-slate-200'}`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${st.state === 'done' ? 'bg-emerald-500' : st.state === 'current' ? 'bg-amber-500' : 'bg-slate-300'}`} />
+                    {st.name}{st.sub ? ' · vendor' : ''}
+                  </span>
+                </React.Fragment>
+              ))}
+            </div>
+          )}
         </div>
 
         {open && (
           <div className="mt-1 mb-2 space-y-1">
-            {wo.cards.length > 0 && (
+            {visibleCards.length > 0 && (
               <div className="ml-6 border border-slate-200 rounded-lg bg-white overflow-x-auto shadow-sm">
                 <table className="w-full min-w-[960px] table-fixed text-left">
                   <colgroup>
@@ -7319,7 +7489,7 @@ const JobCard = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {wo.cards.map((row, rIdx) => (
+                    {visibleCards.map((row, rIdx) => (
                       <tr key={row.id} className={`align-middle transition-colors hover:bg-indigo-50/30 ${row.status === 'IN_PROGRESS' ? 'bg-amber-50/30' : (rIdx % 2 ? 'bg-slate-50/40' : 'bg-white')}`}>
                         {jcOpColumns.map(col => (
                           <td key={col.key + col.label} className={`px-2.5 py-2 ${col.className || ''}`}>
@@ -7344,9 +7514,11 @@ const JobCard = () => {
   };
 
   const renderDrawingWiseJobCards = () => {
-    const totalPages = Math.max(1, Math.ceil(drawingTree.length / jcTreePageSize));
+    // plans with at least one operation in the chosen state (all plans when the filter is "All")
+    const tree = opStateFilter === 'ALL' ? drawingTree : drawingTree.filter(p => p.roots.some(nodeMatchesFilter));
+    const totalPages = Math.max(1, Math.ceil(tree.length / jcTreePageSize));
     const page = Math.min(jcTreePage, totalPages);
-    const pagePlans = drawingTree.slice((page - 1) * jcTreePageSize, page * jcTreePageSize);
+    const pagePlans = tree.slice((page - 1) * jcTreePageSize, page * jcTreePageSize);
     return (
       <div className="mt-3 bg-white border border-slate-200 rounded">
         <div className="flex flex-wrap items-center justify-between gap-2 p-3 border-b border-slate-100">
@@ -7378,18 +7550,27 @@ const JobCard = () => {
                 </button>
               )}
             </div>
-            <button className="flex items-center gap-2 p-2 bg-white border border-slate-200 rounded text-xs text-slate-600 hover:bg-slate-50 transition-all">
-              <Filter className="w-4 h-4" />
-              All Operational States
-              <ChevronDown className="w-4 h-4 ml-2" />
-            </button>
+            {/* operation-state filter (effective status: job card + Production Scheduling + challans / inward QC) */}
+            <div className="relative flex items-center">
+              <Filter className="w-4 h-4 absolute left-2 text-slate-500 pointer-events-none" />
+              <select
+                value={opStateFilter}
+                onChange={(e) => { setOpStateFilter(e.target.value); setJcTreePage(1); }}
+                className={`pl-8 pr-3 py-2 bg-white border rounded text-xs outline-none cursor-pointer ${opStateFilter === 'ALL' ? 'border-slate-200 text-slate-600' : 'border-indigo-300 text-indigo-700'}`}
+              >
+                <option value="ALL">All Operational States</option>
+                {['PENDING', 'SCHEDULED', 'RUNNING', 'HOLD', 'AT_VENDOR', 'QC_PENDING', 'COMPLETED'].map(k => (
+                  <option key={k} value={k}>{EFF_STATUS[k].label}</option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 
         {loading ? (
           <div className="p-8 text-center text-xs text-slate-400">Loading...</div>
         ) : pagePlans.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-400">No job cards found</div>
+          <div className="p-8 text-center text-xs text-slate-400">{opStateFilter === 'ALL' ? 'No job cards found' : `No operations "${EFF_STATUS[opStateFilter]?.label}"`}</div>
         ) : (
           <div className="divide-y divide-slate-100">
             {pagePlans.map(plan => {
@@ -7423,7 +7604,7 @@ const JobCard = () => {
 
         <div className="flex items-center justify-between p-3 border-t border-slate-100 text-xs text-slate-500">
           <span>
-            Showing {drawingTree.length ? (page - 1) * jcTreePageSize + 1 : 0} to {Math.min(page * jcTreePageSize, drawingTree.length)} of {drawingTree.length} plans
+            Showing {tree.length ? (page - 1) * jcTreePageSize + 1 : 0} to {Math.min(page * jcTreePageSize, tree.length)} of {tree.length} plans
           </span>
           <div className="flex items-center gap-1">
             <button type="button" disabled={page <= 1} onClick={() => setJcTreePage(page - 1)}

@@ -255,7 +255,60 @@ const listJobCards = async () => {
     }
   }
 
+  // Read only, Job Card page tracking: the process type / subcontractor set in Configure Work Order, and the
+  // subcontract challan + inward QC quantities of each job card. Nothing is written.
+  await addTrackingFields(rows, planIds);
+
   return rows;
+};
+
+const addTrackingFields = async (rows, planIds) => {
+  if (!rows.length) return;
+  const baseOf = (n) => String(n || '').replace(/\s*·\s*Setup\s+\d+\s*$/i, '').trim().toLowerCase();
+  const norm = (v) => String(v || '').trim().toLowerCase();
+  // 1. Configure Work Order: process type + subcontractor per operation
+  let ovs = [];
+  if (planIds.length) {
+    try {
+      [ovs] = await pool.query(
+        `SELECT o.plan_id, o.operation_name, o.process_type, o.source_item, s.subcontractor_name
+         FROM production_plan_op_overrides o LEFT JOIN subcontractors s ON s.id = o.subcontractor_id
+         WHERE o.plan_id IN (?) ORDER BY o.id ASC`,
+        [planIds]
+      );
+    } catch (e) {
+      if (!['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR'].includes(e.code)) throw e;
+    }
+  }
+  // 2. challans: sent (outward), received (inward), inward QC accepted / pending
+  const ids = rows.map((r) => r.id);
+  const sumBy = async (sql) => {
+    try {
+      const [r] = await pool.query(sql, [ids]);
+      return Object.fromEntries(r.map((x) => [x.job_card_id, x]));
+    } catch (e) {
+      if (['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR'].includes(e.code)) return {};
+      throw e;
+    }
+  };
+  const sent = await sumBy('SELECT job_card_id, SUM(dispatch_qty) AS qty FROM outward_challans WHERE job_card_id IN (?) GROUP BY job_card_id');
+  const recv = await sumBy('SELECT job_card_id, SUM(total_received_qty) AS qty FROM inward_challans WHERE job_card_id IN (?) GROUP BY job_card_id');
+  const qc = await sumBy(
+    `SELECT job_card_id, SUM(CASE WHEN status = 'APPROVED' THEN accepted_qty ELSE 0 END) AS accepted,
+            SUM(CASE WHEN status = 'APPROVED' THEN 0 ELSE 1 END) AS pending
+     FROM job_card_quality_logs WHERE inward_challan_id IS NOT NULL AND job_card_id IN (?) GROUP BY job_card_id`
+  );
+  for (const row of rows) {
+    const opBase = baseOf(row.operation_name);
+    const mine = ovs.filter((o) => Number(o.plan_id) === Number(row.plan_id) && baseOf(o.operation_name) === opBase);
+    const own = mine.find((o) => [norm(row.item_code), norm(row.drawing_no)].includes(norm(o.source_item))) || mine[0];
+    row.plan_process_type = own ? own.process_type || null : null;
+    row.subcontractor_name = own ? own.subcontractor_name || null : null;
+    row.challan_sent_qty = parseFloat(sent[row.id]?.qty || 0);
+    row.challan_received_qty = parseFloat(recv[row.id]?.qty || 0);
+    row.inward_qc_accepted_qty = parseFloat(qc[row.id]?.accepted || 0);
+    row.inward_qc_pending = Number(qc[row.id]?.pending || 0) > 0;
+  }
 };
 
 const getActiveAllocations = async () => {
@@ -2915,7 +2968,10 @@ const getSchedulingSyncAll = async () => {
         actualMin: r.summary.actualMin,
         setups: r.setups.length,
         machines: [...new Set(r.setups.map((x) => x.machine).filter(Boolean))],
-        operators: [...new Set(r.setups.flatMap((x) => x.operators || []))]
+        operators: [...new Set(r.setups.flatMap((x) => x.operators || []))],
+        // scheduled window of the operation (earliest planned start / latest planned end of its setups)
+        plannedStart: r.setups.map((x) => x.plannedStart).filter(Boolean).sort()[0] || null,
+        plannedEnd: r.setups.map((x) => x.plannedEnd).filter(Boolean).sort().slice(-1)[0] || null
       };
     }
   }
