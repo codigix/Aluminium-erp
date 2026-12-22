@@ -2,12 +2,13 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Card, Modal, FormControl, StatusBadge, SearchableSelect, Tabs, Button, DataTable } from '../components/ui.jsx';
 import DrawingPreviewModal from '../components/DrawingPreviewModal.jsx';
+import OutwardChallanModal from '../components/OutwardChallanModal.jsx';
 import ItemsMaster from './ItemsMaster.jsx';
 import {
   Eye, BarChart2, Settings, Send, Edit2, FileText, Trash2,
   Search, Filter, Plus, Zap, CheckCircle2, FileJson,
   MoreVertical, Activity, Layers, Target, Clock, AlertCircle, X,
-  ArrowLeft, Save, RefreshCw, Package
+  ArrowLeft, Save, RefreshCw, Package, Truck
 } from 'lucide-react';
 import Swal from 'sweetalert2';
 import { successToast, errorToast } from '../utils/toast';
@@ -503,6 +504,17 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       .then(d => setOperationsMaster(Array.isArray(d) ? d : (Array.isArray(d?.data) ? d.data : [])))
       .catch(() => {});
   }, [configModalOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  // subcontractors for a Sub-Contract operation (Production › Subcontractor Master, active only; reloaded each time the page opens)
+  const [subcontractorsList, setSubcontractorsList] = useState([]);
+  useEffect(() => {
+    if (!configModalOpen) return;
+    const token = localStorage.getItem('authToken');
+    fetch(`${API_BASE}/subcontractors?active=1`, { headers: { 'Authorization': `Bearer ${token}` } })
+      .then(r => (r.ok ? r.json() : []))
+      .then(d => setSubcontractorsList(Array.isArray(d) ? d : (Array.isArray(d?.data) ? d.data : [])))
+      .catch(() => {});
+  }, [configModalOpen]);
+  const isSubContract = (pt) => /sub|out/i.test(String(pt || ''));
   useEffect(() => { if (!configModalOpen) setOpEditor(null); }, [configModalOpen]);
   // Configure Work Order opens as a page: start at its top
   useEffect(() => {
@@ -533,15 +545,53 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       .catch(() => setPendingWoOps([]));
   };
   useEffect(loadPendingWoOps, [configModalOpen, selectedPlanConfig]); // eslint-disable-line react-hooks/exhaustive-deps
-  const addPendingOpsToWorkOrders = async () => {
-    const list = pendingWoOps.map((p) => `${p.itemCode} (${p.woNumber}): ${p.operations.join(', ')}`).join('\n');
-    const ok = await Swal.fire({
-      title: 'Add new operations to the work orders?',
-      text: `Each operation is added to its own part's existing work order — no new work order is made.\n\n${list}`,
-      icon: 'question', showCancelButton: true, confirmButtonColor: '#4f46e5', cancelButtonColor: '#64748b',
-      confirmButtonText: 'Yes, add them', cancelButtonText: 'Cancel'
-    });
-    if (!ok.isConfirmed) return;
+  // Job cards of the plan's work orders (read only): a Sub-Contract operation's truck icon opens the Outward Challan
+  // of its job card — the same screen as Job Card › truck icon
+  const [planJobCards, setPlanJobCards] = useState([]);
+  const [jobCardsReload, setJobCardsReload] = useState(0);
+  useEffect(() => {
+    const id = selectedPlanConfig?.id;
+    if (!configModalOpen || !id || !(selectedPlanConfig?.wo_count > 0)) { setPlanJobCards([]); return; }
+    const token = localStorage.getItem('authToken');
+    fetch(`${API_BASE}/work-orders/plan-operations/${id}/job-cards`, { headers: { 'Authorization': `Bearer ${token}` } })
+      .then(r => (r.ok ? r.json() : []))
+      .then(d => setPlanJobCards(Array.isArray(d) ? d : []))
+      .catch(() => setPlanJobCards([]));
+  }, [configModalOpen, selectedPlanConfig, jobCardsReload]);
+  // the job card of an operation: same operation name, on the work order of the operation's item
+  // (an operation for the main item / no item → the plan's own item)
+  const jobCardOfOp = (op, cards = planJobCards) => {
+    const norm = (v) => String(v || '').trim().toUpperCase();
+    const name = norm(setupBaseName(op?.operation_name));
+    let item = norm(op?.source_item);
+    if (!item || item === 'MAIN ITEM') item = norm(selectedPlanConfig?.item_code);
+    const same = cards.filter((jc) => norm(jc.operation_name) === name);
+    // a single job card of that operation in the plan is used even when its item code is written differently
+    return same.find((jc) => norm(jc.item_code) === item) || (same.length === 1 ? same[0] : null);
+  };
+  // the Outward Challan opens here, inside Configure Work Order (same form and API as the Job Card page)
+  const [challanJc, setChallanJc] = useState(null);
+  // the operation's subcontractor (Configure Work Order) goes with it, to fill the challan
+  // qty: the operation's own planned qty in Configure Work Order (e.g. 2 of 4) → the challan is for that qty
+  // sendQty: what is still to send for this operation / this plan (Plan 1, Plan 2 …) → the new challan's qty
+  const openOutwardChallan = (jc, op, qty, sendQty) => setChallanJc({
+    ...jc,
+    ...(parseFloat(qty) > 0 ? { planned_qty: Math.min(parseFloat(qty), parseFloat(jc.planned_qty) || parseFloat(qty)) } : {}),
+    ...(parseFloat(sendQty) > 0 ? { challan_qty: parseFloat(sendQty) } : {}),
+    subcontractor_id: op?.subcontractor_id || null, subcontractor_name: op?.subcontractor_name || ''
+  });
+  // silent: from the truck icon — no confirm box, the challan opens right after
+  const addPendingOpsToWorkOrders = async (silent = false) => {
+    if (!silent) {
+      const list = pendingWoOps.map((p) => `${p.itemCode} (${p.woNumber}): ${p.operations.join(', ')}`).join('\n');
+      const ok = await Swal.fire({
+        title: 'Add new operations to the work orders?',
+        text: `Each operation is added to its own part's existing work order — no new work order is made.\n\n${list}`,
+        icon: 'question', showCancelButton: true, confirmButtonColor: '#4f46e5', cancelButtonColor: '#64748b',
+        confirmButtonText: 'Yes, add them', cancelButtonText: 'Cancel'
+      });
+      if (!ok.isConfirmed) return false;
+    }
     try {
       setAddingWoOps(true);
       const token = localStorage.getItem('authToken');
@@ -550,10 +600,28 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       if (!r.ok) throw new Error(b.error || 'Failed to add operations to the work orders');
       successToast(b.message || 'Operations added to the work orders');
       loadPendingWoOps();
+      setJobCardsReload(n => n + 1); // new job cards → truck icons become active
+      return true;
     } catch (e) {
       errorToast(e.message);
+      return false;
     } finally {
       setAddingWoOps(false);
+    }
+  };
+  // truck icon of an operation that has no job card yet: add it to the work order first (same confirm as
+  // the Update Work Order button), then open the challan of its new job card
+  const openChallanAfterWoUpdate = async (op, qty, sendQty) => {
+    if (!(await addPendingOpsToWorkOrders(true))) return;
+    try {
+      const token = localStorage.getItem('authToken');
+      const r = await fetch(`${API_BASE}/work-orders/plan-operations/${selectedPlanConfig.id}/job-cards`, { headers: { 'Authorization': `Bearer ${token}` } });
+      const cards = r.ok ? await r.json() : [];
+      const jc = jobCardOfOp(op, Array.isArray(cards) ? cards : []);
+      if (jc) openOutwardChallan(jc, op, qty, sendQty);
+      else errorToast('Job card not found for this operation');
+    } catch (e) {
+      errorToast(e.message);
     }
   };
 
@@ -579,6 +647,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
   const startAddOperation = () => setOpEditor({
     op_ref: null, operation_name: '', workstation: '', process_type: 'In-House',
     cycle_time_min: '', setup_time_min: '', hourly_rate: '', source_item: planSourceItems()[0] || '',
+    subcontractor_id: '', vendor_rate: '',
     extra_setups: [], extra_lots: []
   });
   const startEditOperation = (op) => {
@@ -591,7 +660,10 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       // saved planned start / end ('YYYY-MM-DDTHH:MM'), empty when never saved
       start_at: op.start_at || '', end_at: op.end_at || '',
       // saved planned qty of this setup, empty = the plan qty
-      row_qty: parseFloat(op.planned_qty) > 0 ? String(parseFloat(op.planned_qty)) : ''
+      row_qty: parseFloat(op.planned_qty) > 0 ? String(parseFloat(op.planned_qty)) : '',
+      // Sub-Contract: saved subcontractor (Subcontractor Master) and rate per unit
+      subcontractor_id: op.subcontractor_id ? String(op.subcontractor_id) : '',
+      vendor_rate: op.vendor_rate !== null && op.vendor_rate !== undefined ? String(op.vendor_rate) : ''
     };
     // initial: the values as opened, so "Add Setup" alone does not mark the operation as Edited
     setOpEditor({ op_ref: op.op_ref, ...fields, initial: fields, extra_setups: [], extra_lots: [] });
@@ -759,6 +831,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       setup_time_min: parseFloat(head.setup_time_min) || '',
       hourly_rate: parseFloat(head.hourly_rate) || '',
       source_item: head.source_item || '',
+      subcontractor_id: head.subcontractor_id ? String(head.subcontractor_id) : '',
+      vendor_rate: head.vendor_rate !== null && head.vendor_rate !== undefined ? String(head.vendor_rate) : '',
       row_qty: String(remaining),
       extra_setups: inLot.filter((o) => o !== head).map((o) => ({
         cycle_time_min: parseFloat(o.cycle_time_min) || '', setup_time_min: parseFloat(o.setup_time_min) || ''
@@ -827,7 +901,12 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
     try {
       setSavingOp(true);
       const token = localStorage.getItem('authToken');
-      const { extra_setups: extras = [], extra_lots: lots = [], initial, full_form: fullForm, removed_setups: removedSetups = [], ...mainRaw } = opEditor;
+      const { extra_setups: extrasAll = [], extra_lots: lotsAll = [], initial, full_form: fullForm, removed_setups: removedSetups = [], ...mainRaw } = opEditor;
+      // Sub-Contract (outsourced) has no times and no setups: new setups are not added (saved ones are kept, without times),
+      // each plan is saved as one row
+      const subOp = isSubContract(opEditor.process_type);
+      const extras = subOp ? extrasAll.filter((s) => s.op_ref) : extrasAll;
+      const lots = subOp ? lotsAll.map((l) => ({ ...l, setups: l.setups.slice(0, 1) })) : lotsAll;
       // the Start / End shown in the form are saved with each row ('YYYY-MM-DDTHH:MM')
       const times = editorTimesRef.current || [];
       const p2 = (v) => String(v).padStart(2, '0');
@@ -862,6 +941,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
       const common = {
         op_ref: null,
         workstation: main.workstation, process_type: main.process_type, hourly_rate: main.hourly_rate,
+        subcontractor_id: main.subcontractor_id, vendor_rate: main.vendor_rate,
         source_item: main.source_item || planSourceItems()[0] || '',
         additional_plan: additionalPlan
       };
@@ -5585,6 +5665,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                     if (Number.isNaN(cur.getTime())) cur = new Date();
                     allOpRows.forEach((r) => {
                       if (r.header) return;
+                      // Sub-Contract (outsourced) takes no time on the plan: the next operation starts where the last one ended
+                      if (isSubContract(r.op.process_type || r.op.operation_type)) { timeline.set(r.op, { s: new Date(cur), e: new Date(cur) }); return; }
                       // saved Start / End (from the operation form) are shown as saved; otherwise one after another
                       const savedS = r.op.start_at ? new Date(r.op.start_at) : null;
                       const savedE = r.op.end_at ? new Date(r.op.end_at) : null;
@@ -5747,6 +5829,54 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                           ) : null}
                         </div>
 
+                        {/* Sub-Contract: subcontractor from Production › Subcontractor Master and rate per unit */}
+                        {isSubContract(opEditor.process_type) && (
+                          <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-end rounded border border-orange-200 bg-orange-50/60 p-2">
+                            <div className="md:col-span-4">
+                              <label className="text-[10px] text-slate-500">Subcontractor <span className="text-slate-400">(Subcontractor Master)</span></label>
+                              <SearchableSelect
+                                value={opEditor.subcontractor_id || ''}
+                                allowCustom={false}
+                                placeholder={subcontractorsList.length ? 'Select Subcontractor' : 'No subcontractors — add in Subcontractor Master'}
+                                className="!p-1.5"
+                                options={[
+                                  // a saved subcontractor that is now inactive still shows on its operation
+                                  ...(opEditor.subcontractor_id && !subcontractorsList.some(s => String(s.id) === String(opEditor.subcontractor_id))
+                                    ? [{ value: String(opEditor.subcontractor_id), label: (selectedPlanConfig?.operations || []).find(o => String(o.subcontractor_id) === String(opEditor.subcontractor_id))?.subcontractor_name || `Subcontractor ${opEditor.subcontractor_id}` }]
+                                    : []),
+                                  ...subcontractorsList.map(s => ({
+                                    value: String(s.id),
+                                    label: `${s.subcontractor_name}${s.subcontractor_code ? ` (${s.subcontractor_code})` : ''}${s.services ? ` — ${s.services}` : ''}`
+                                  }))
+                                ]}
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  const s = subcontractorsList.find(x => String(x.id) === String(v));
+                                  // the subcontractor's default rate fills the rate when it is empty
+                                  setOpEditor(prev => ({
+                                    ...prev,
+                                    subcontractor_id: v,
+                                    vendor_rate: (prev.vendor_rate === '' || prev.vendor_rate === null || prev.vendor_rate === undefined) && parseFloat(s?.default_rate) > 0 ? String(parseFloat(s.default_rate)) : prev.vendor_rate
+                                  }));
+                                }}
+                              />
+                            </div>
+                            <div className="md:col-span-2">
+                              <label className="text-[10px] text-slate-500">Rate per Unit (₹)</label>
+                              <input type="number" min="0" step="0.01" placeholder="0.00" value={opEditor.vendor_rate ?? ''}
+                                onChange={(e) => setOpEditor(prev => ({ ...prev, vendor_rate: e.target.value }))}
+                                className="w-full p-1.5 border border-slate-200 rounded text-xs bg-white text-right" />
+                            </div>
+                            <div className="md:col-span-6 text-[11px] text-slate-500">
+                              {(() => {
+                                const rate = parseFloat(opEditor.vendor_rate) || 0;
+                                const qty = editorQty(opEditor);
+                                return rate > 0 && qty > 0 ? <>Subcontract cost: {qty} × ₹{rate.toFixed(2)} = <b className="text-slate-800">₹{(qty * rate).toFixed(2)}</b></> : 'This operation is done outside by the subcontractor.';
+                              })()}
+                            </div>
+                          </div>
+                        )}
+
                         {/* 2. Setups: Setup 1 = the operation itself; Setup 2, 3 ... are saved as "<operation> · Setup N" */}
                         {(() => {
                           const base = setupBaseName(opEditor.operation_name);
@@ -5872,7 +6002,11 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                           );
                           // The full setup table of one plan (the same for Plan 1 and every plan added in the form):
                           // Net Time, Setup, Execution Time, Start time and End time of each setup, then the total
+                          // Sub-Contract: the operation is done outside, so the In-House setup table is not shown
+                          // (the times above are still worked out and saved as before)
+                          const hideSetups = isSubContract(opEditor.process_type);
                           const renderSetupTable = (rows, times, q) => {
+                            if (hideSetups) return null;
                             const total = rows.reduce((t, r) => t + execWith(q, r), 0);
                             return (
                               <table className="w-full text-xs">
@@ -5952,7 +6086,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                           const showPlanBars = lotList.length > 0 || lotNos.first > 1;
                           return (
                             <div className="space-y-2">
-                            <div className="rounded border border-indigo-100 bg-white">
+                            <div className={hideSetups && !showPlanBars ? 'hidden' : 'rounded border border-indigo-100 bg-white'}>
                               {showPlanBars && (
                                 <div className="flex flex-wrap items-center gap-3 px-2 py-1.5 bg-indigo-50 border-b border-indigo-100">
                                   <span className="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-bold">Plan {lotNos.first}</span>
@@ -5998,11 +6132,14 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
 
                         {/* 3. Actions */}
                         <div className="flex items-center justify-between gap-2">
+                          {/* setups are In-House only: hidden for a Sub-Contract operation */}
+                          {!isSubContract(opEditor.process_type) && (
                           <button type="button" onClick={addSetupRow} disabled={!opEditor.operation_name?.trim()}
                             title={opEditor.operation_name?.trim() ? 'Add another setup of this operation' : 'Select the operation first'}
                             className="flex items-center gap-1 px-2.5 py-1.5 border border-dashed border-indigo-300 text-indigo-700 bg-white rounded text-xs hover:bg-indigo-50 disabled:opacity-40">
                             <Plus className="w-3.5 h-3.5" /> Add Setup
                           </button>
+                          )}
                           {/* another plan of the same operation (own qty and start); only from the operation itself, not from a single setup */}
                           {isLotHead(opEditor) && (
                             <>
@@ -6094,6 +6231,41 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                       </button>
                     );
                   };
+                  // Sub-Contract operation: truck icon opens the Outward Challan of its job card (same screen as Job Card › truck icon).
+                  // Disabled until the operation has a job card (Update Work Order / Work Order first).
+                  // qty of one plan (Plan 1, Plan 2 …) of an operation — same as the "Qty" shown on its header
+                  const groupQtyOf = (g) => Math.min(g.members.filter(isLotHead).reduce((t, m) => t + opQtyOf(m), 0) || opQtyOf(g.first), planQty);
+                  const ChallanButton = ({ op, group, idx }) => {
+                    const jc = jobCardOfOp(op);
+                    // Plan 1, Plan 2 … share one job card: challans sent on it fill Plan 1 first, then Plan 2 …
+                    // so each plan has its own truck icon for its own qty
+                    let myQty = Math.min(opQtyOf(op), parseFloat(jc?.planned_qty) || opQtyOf(op));
+                    let prevQty = 0;
+                    if (group?.lot) {
+                      myQty = groupQtyOf(group);
+                      prevQty = opDisplayRows.slice(0, idx)
+                        .filter((p) => p.header && p.lot && p.base === group.base && p.first?.source_item === group.first?.source_item)
+                        .reduce((t, p) => t + groupQtyOf(p), 0);
+                    }
+                    const sent = parseFloat(jc?.dispatch_qty || 0);
+                    const left = myQty - Math.min(Math.max(sent - prevQty, 0), myQty);
+                    // hide only when this operation / plan qty is fully sent (partial → icon stays for the rest)
+                    if (jc && left <= 0) return null;
+                    // no job card yet but the plan has work orders → clicking adds it to the work order, then opens the challan
+                    const canAddToWo = !jc && selectedPlanConfig?.wo_count > 0;
+                    const tip = jc
+                      ? `Create Outward Challan — ${jc.job_card_no || 'job card'}${jc.wo_number ? ` (${jc.wo_number})` : ''}`
+                      : canAddToWo
+                        ? 'Create Outward Challan — adds this operation to the work order first'
+                        : 'No work order yet — create the Work Order first';
+                    return (
+                      <button type="button" onClick={() => (jc ? openOutwardChallan(jc, op, myQty, left) : canAddToWo && openChallanAfterWoUpdate(op, myQty, myQty))}
+                        disabled={(!jc && !canAddToWo) || addingWoOps} title={tip}
+                        className="inline-flex align-middle p-1 mr-1 text-amber-700 hover:bg-amber-50 rounded disabled:opacity-30 disabled:cursor-not-allowed">
+                        <Truck className="w-4 h-4" />
+                      </button>
+                    );
+                  };
                   const renderGroupHeader = (g, idx) => (
                     <tr key={`g${idx}`} className="bg-slate-100/80 border-t-2 border-slate-200">
                       <td className="py-2.5 px-3">
@@ -6141,18 +6313,33 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                           }`}>
                           {g.first.process_type || g.first.operation_type || 'In-House'}
                         </span>
+                        {g.first.subcontractor_name && isSubContract(g.first.process_type || g.first.operation_type) && (
+                          <div className="text-[11px] text-amber-800 mt-0.5 truncate max-w-[160px]" title={g.first.subcontractor_name}>{g.first.subcontractor_name}</div>
+                        )}
                       </td>
                       <td className="py-2.5 px-3" />
                       <td className="py-2.5 px-3" />
-                      <td className="py-2.5 px-3 text-right text-indigo-800 font-bold whitespace-nowrap" title="Total of all setups">
-                        {Math.round(g.members.reduce((t, m) => t + execMinOf(m), 0))} min
-                      </td>
-                      {dtCell(timeline.get(g.members[0])?.s, 'font-semibold')}
-                      {dtCell(timeline.get(g.members[g.members.length - 1])?.e, 'font-semibold')}
+                      {/* Sub-Contract (outsourced): no times — shown as "—" */}
+                      {isSubContract(g.first.process_type || g.first.operation_type) ? (
+                        <>
+                          <td className="py-2.5 px-3 text-right text-slate-400" title="Outsourced — no time">—</td>
+                          {dtCell(null)}
+                          {dtCell(null)}
+                        </>
+                      ) : (
+                        <>
+                          <td className="py-2.5 px-3 text-right text-indigo-800 font-bold whitespace-nowrap" title="Total of all setups">
+                            {Math.round(g.members.reduce((t, m) => t + execMinOf(m), 0))} min
+                          </td>
+                          {dtCell(timeline.get(g.members[0])?.s, 'font-semibold')}
+                          {dtCell(timeline.get(g.members[g.members.length - 1])?.e, 'font-semibold')}
+                        </>
+                      )}
                       {SHOW_WS_RATE && <td className="py-2.5 px-3" />}
                       {showActions && (
                         <td className="py-2.5 px-3">
                           <div className="flex items-center justify-center gap-2">
+                            {isSubContract(g.first?.process_type || g.first?.operation_type) && <ChallanButton op={g.first} group={g} idx={idx} />}
                             {/* main operation: edit it with all its setups in the full form (setups below stay inline editable) */}
                             {canEdit && g.first?.plan_added && (
                               <button type="button" onClick={() => startEditOperationGroup(g.members)} disabled={!!opEditor}
@@ -6271,28 +6458,45 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                           {SHOW_WS_RATE && <td className="py-2.5 px-3 text-slate-700">{op.workstation || 'Unassigned'}</td>}
                           <td className="py-2.5 px-3">
                             {/* a setup works under its operation's process type (shown on the operation row) */}
-                            {sub ? null : (
+                            {sub ? null : (<>
                               <span className={`px-2 py-0.5 rounded text-xs font-medium ${(op.process_type || op.operation_type || 'In-House') === 'Sub-Contract'
                                 ? 'bg-amber-100 text-amber-800'
                                 : 'bg-indigo-100 text-indigo-800'
                                 }`}>
                                 {op.process_type || op.operation_type || 'In-House'}
                               </span>
-                            )}
+                              {op.subcontractor_name && isSubContract(op.process_type || op.operation_type) && (
+                                <div className="text-[11px] text-amber-800 mt-0.5 truncate max-w-[160px]" title={op.subcontractor_name}>{op.subcontractor_name}</div>
+                              )}
+                            </>)}
                           </td>
-                          <td className="py-2.5 px-3 text-right text-slate-800 whitespace-nowrap">{parseFloat(op.cycle_time_min) || Math.round(parseFloat(op.net_time || op.base_time || 0) * 60)} min</td>
-                          <td className="py-2.5 px-3 text-right text-slate-800 whitespace-nowrap">{parseFloat(op.setup_time_min) || 0} min</td>
-                          <td className="py-2.5 px-3 text-right text-indigo-700 font-semibold whitespace-nowrap">
-                            {/* Execution time = (unit qty × net time) + (unit qty × setup time) — same as the Setups table in the editor */}
-                            {Math.round(execMinOf(op))} min
-                          </td>
-                          {dtCell(timeline.get(op)?.s)}
-                          {dtCell(timeline.get(op)?.e)}
+                          {/* Sub-Contract (outsourced): no net / setup / execution time and no start / end — shown as "—" */}
+                          {isSubContract(op.process_type || op.operation_type) ? (
+                            <>
+                              <td className="py-2.5 px-3 text-right text-slate-400" title="Outsourced — no time">—</td>
+                              <td className="py-2.5 px-3 text-right text-slate-400" title="Outsourced — no time">—</td>
+                              <td className="py-2.5 px-3 text-right text-slate-400" title="Outsourced — no time">—</td>
+                              {dtCell(null)}
+                              {dtCell(null)}
+                            </>
+                          ) : (
+                            <>
+                              <td className="py-2.5 px-3 text-right text-slate-800 whitespace-nowrap">{parseFloat(op.cycle_time_min) || Math.round(parseFloat(op.net_time || op.base_time || 0) * 60)} min</td>
+                              <td className="py-2.5 px-3 text-right text-slate-800 whitespace-nowrap">{parseFloat(op.setup_time_min) || 0} min</td>
+                              <td className="py-2.5 px-3 text-right text-indigo-700 font-semibold whitespace-nowrap">
+                                {/* Execution time = (unit qty × net time) + (unit qty × setup time) — same as the Setups table in the editor */}
+                                {Math.round(execMinOf(op))} min
+                              </td>
+                              {dtCell(timeline.get(op)?.s)}
+                              {dtCell(timeline.get(op)?.e)}
+                            </>
+                          )}
                           {SHOW_WS_RATE && <td className="py-2.5 px-3 text-right text-slate-700">₹{op.hourly_rate || 0}</td>}
                           {showActions && (
                             <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                              {!sub && isSubContract(op.process_type || op.operation_type) && <ChallanButton op={op} />}
                               {!canEdit ? null : op.op_ref ? (
-                                <div className="flex items-center justify-center gap-1">
+                                <div className="inline-flex items-center justify-center gap-1 align-middle">
                                   {op.plan_edited && <span className="text-[10px] px-1.5 rounded bg-amber-100 text-amber-800">Edited</span>}
                                   <button type="button" onClick={() => startEditOperation(op)} disabled={!!opEditor}
                                     className="p-1 text-blue-700 hover:bg-blue-50 rounded disabled:opacity-40" title="Edit for this plan">
@@ -6385,7 +6589,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
               {/* operations added after the work orders were made: added to their own part's existing work order */}
               {selectedPlanConfig?.wo_count > 0 && pendingWoOps.length > 0 && (
                 <button
-                  onClick={addPendingOpsToWorkOrders}
+                  onClick={() => addPendingOpsToWorkOrders()}
                   disabled={addingWoOps}
                   title={pendingWoOps.map((p) => `${p.itemCode} (${p.woNumber}): ${p.operations.join(', ')}`).join('\n')}
                   className="flex items-center gap-2 p-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 transition-all text-xs shadow-sm shadow-indigo-100 disabled:opacity-50"
@@ -6434,6 +6638,13 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
 
       {/* Bulk Material Request Review Modal */}
       {renderBulkMRModal()}
+
+      {/* Outward Challan of a Sub-Contract operation's job card (Configure Work Order › truck icon) */}
+      <OutwardChallanModal
+        jobCard={challanJc}
+        onClose={() => setChallanJc(null)}
+        onSaved={() => setJobCardsReload((n) => n + 1)}
+      />
     </div>
   );
 };

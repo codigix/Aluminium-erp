@@ -55,6 +55,7 @@ import BOMApproval from './pages/BOMApproval'
 import BOMFormPage from './pages/BOMFormPage'
 import WorkstationMaster from './pages/WorkstationMaster'
 import OperationMaster from './pages/OperationMaster'
+import SubcontractorMaster from './pages/SubcontractorMaster'
 import ProjectRequests from './pages/ProjectRequests'
 import MaterialRequirements from './pages/MaterialRequirements'
 import ProductionPlan from './pages/ProductionPlan'
@@ -114,7 +115,7 @@ import './index.css'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000');
 const API_HOST = API_BASE
-const MODULE_IDS = ['dashboard', 'admin-dashboard', 'project-analysis', 'sales-report', 'approved-quotations', 'active-clients', 'sales-report-details', 'procurement-report', 'production-report', 'inventory-report', 'accounts-report', 'oee-analysis', 'machine-analysis', 'material-consumption', 'sales-dashboard', 'design-dashboard', 'production-dashboard', 'procurement-dashboard', 'item-master', 'company-master', 'client-contacts', 'customer-master', 'customer-po', 'sales-order', 'sales-invoice', 'customer-drawing', 'client-quotations', 'quotation-form', 'part-tracking', 'vendor-management', 'suppliers', 'quotations', 'purchase-orders', 'po-receipts', 'purchase-returns', 'po-receipt-details', 'inventory-dashboard', 'quality-dashboard', 'accounts-dashboard', 'po-material-request', 'grn', 'qc-inspections', 'stock-ledger', 'stock-balance', 'incoming-qc', 'quality-rejections', 'quality-reports', 'quality-rejection-entry', 'warehouses', 'design-orders', 'drawing-master', 'bom-creation', 'routing-operations', 'process-sheet', 'bom-approval', 'bom-form', 'workstation-master', 'operation-master', 'project-requests', 'material-requirements', 'production-plan', 'production-scheduling', 'work-order', 'work-order-form', 'job-card', 'sub-contract-challans', 'stock-entries', 'incoming-orders', 'vendor-inward-challans', 'invoice-received', 'payment-processing', 'payment-received', 'record-payment-received', 'record-payment-made', 'payment-history', 'customer-payment-history', 'ledger-statement', 'bank-accounts', 'shipment-dashboard', 'shipment-orders', 'shipment-planning', 'dispatch-management', 'delivery-challan', 'shipment-tracking', 'shipment-returns', 'shipment-reports', 'work-order-details', 'grn-po-details', 'qc-grn-details', 'shipment-details', 'transaction-details', 'stock-details', 'admin-company-master', 'admin-master', 'database-backup', 'quotation-approvals']
+const MODULE_IDS = ['dashboard', 'subcontractor-master','admin-dashboard', 'project-analysis', 'sales-report', 'approved-quotations', 'active-clients', 'sales-report-details', 'procurement-report', 'production-report', 'inventory-report', 'accounts-report', 'oee-analysis', 'machine-analysis', 'material-consumption', 'sales-dashboard', 'design-dashboard', 'production-dashboard', 'procurement-dashboard', 'item-master', 'company-master', 'client-contacts', 'customer-master', 'customer-po', 'sales-order', 'sales-invoice', 'customer-drawing', 'client-quotations', 'quotation-form', 'part-tracking', 'vendor-management', 'suppliers', 'quotations', 'purchase-orders', 'po-receipts', 'purchase-returns', 'po-receipt-details', 'inventory-dashboard', 'quality-dashboard', 'accounts-dashboard', 'po-material-request', 'grn', 'qc-inspections', 'stock-ledger', 'stock-balance', 'incoming-qc', 'quality-rejections', 'quality-reports', 'quality-rejection-entry', 'warehouses', 'design-orders', 'drawing-master', 'bom-creation', 'routing-operations', 'process-sheet', 'bom-approval', 'bom-form', 'workstation-master', 'operation-master', 'project-requests', 'material-requirements', 'production-plan', 'production-scheduling', 'work-order', 'work-order-form', 'job-card', 'sub-contract-challans', 'stock-entries', 'incoming-orders', 'vendor-inward-challans', 'invoice-received', 'payment-processing', 'payment-received', 'record-payment-received', 'record-payment-made', 'payment-history', 'customer-payment-history', 'ledger-statement', 'bank-accounts', 'shipment-dashboard', 'shipment-orders', 'shipment-planning', 'dispatch-management', 'delivery-challan', 'shipment-tracking', 'shipment-returns', 'shipment-reports', 'work-order-details', 'grn-po-details', 'qc-grn-details', 'shipment-details', 'transaction-details', 'stock-details', 'admin-company-master', 'admin-master', 'database-backup', 'quotation-approvals']
 const DEFAULT_MODULE = 'dashboard'
 const HOME_PLANT_STATE = (import.meta.env.VITE_PLANT_STATE || 'maharashtra').toLowerCase()
 const currencyFormatter = new Intl.NumberFormat('en-IN', {
@@ -208,7 +209,7 @@ const getContactStatusActionLabel = status => {
 const DEPARTMENT_MODULES = {
   SALES: ['dashboard', 'item-master', 'company-master', 'client-contacts', 'customer-master', 'customer-po', 'sales-order', 'sales-invoice', 'customer-drawing', 'client-quotations', 'quotation-form', 'sales-report', 'approved-quotations', 'sales-report-details', 'part-tracking'],
   DESIGN_ENG: ['dashboard', 'item-master', 'design-orders', 'drawing-master', 'bom-creation', 'bom-approval', 'bom-form', 'routing-operations', 'process-sheet'],
-  PRODUCTION: ['dashboard', 'item-master', 'project-requests', 'incoming-orders', 'operation-master', 'workstation-master', 'material-requirements', 'production-plan', 'production-scheduling', 'work-order', 'work-order-form', 'job-card', 'sub-contract-challans', 'routing-operations', 'process-sheet', 'production-report', 'work-order-details'],
+  PRODUCTION: ['dashboard', 'item-master', 'project-requests', 'incoming-orders', 'operation-master', 'workstation-master', 'material-requirements', 'production-plan', 'production-scheduling', 'work-order', 'work-order-form', 'job-card', 'sub-contract-challans', 'subcontractor-master', 'routing-operations', 'process-sheet', 'production-report', 'work-order-details'],
   QUALITY: ['dashboard', 'item-master', 'incoming-qc', 'quality-rejections', 'purchase-returns', 'quality-reports', 'quality-rejection-entry', 'qc-inspections'],
   SHIPMENT: ['dashboard', 'item-master', 'shipment-orders', 'shipment-planning', 'dispatch-management', 'delivery-challan', 'shipment-tracking', 'shipment-returns', 'shipment-reports'],
   ACCOUNTS: ['dashboard', 'payment-received', 'record-payment-received', 'record-payment-made', 'payment-history', 'customer-payment-history', 'ledger-statement', 'bank-accounts', 'accounts-report', 'transaction-details'],
@@ -392,6 +393,10 @@ function App() {
     }
     if (modules.includes('production-report') && !modules.includes('operation-master')) {
       modules.push('operation-master')
+    }
+    // Subcontractor Master: with the Production Plan (Sub-Contract operations pick their subcontractor from it)
+    if (modules.includes('production-plan') && !modules.includes('subcontractor-master')) {
+      modules.push('subcontractor-master')
     }
     if (modules.includes('sales-report') && !modules.includes('sales-report-details')) {
       modules.push('sales-report-details')
@@ -1277,6 +1282,7 @@ function App() {
     { label: 'Work Order', moduleId: 'work-order', icon: 'wrench', indent: true, prefix: '/production', hiddenInMenu: true }, // menu entry hidden; the page and its links still work
     { label: 'Job Card', moduleId: 'job-card', icon: 'signature', indent: true, prefix: '/production' },
     { label: 'Subcontract Challans', moduleId: 'sub-contract-challans', icon: 'truck', indent: true, prefix: '/production' },
+    { label: 'Subcontractor Master', moduleId: 'subcontractor-master', icon: 'users', indent: true, prefix: '/production' },
     { label: 'Workstations', moduleId: 'workstation-master', icon: 'cpu', indent: true, prefix: '/production' },
     { label: 'Operations', moduleId: 'operation-master', icon: 'activity', indent: true, prefix: '/production' },
     { label: 'Production Report', moduleId: 'production-report', icon: 'file-bar-chart', indent: true, deptCode: 'PRODUCTION', prefix: '/production' },
@@ -2434,6 +2440,10 @@ function App() {
 
                 {activeModule === 'sub-contract-challans' && (
                   <Challans />
+                )}
+
+                {activeModule === 'subcontractor-master' && (
+                  <SubcontractorMaster />
                 )}
 
                 {activeModule === 'stock-entries' && (

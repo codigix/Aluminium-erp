@@ -610,6 +610,10 @@ const getWorkOrderSetups = async (workOrderId) => {
       const name = String(o.name || '').trim();
       if (!name || /^(shipment|dispatch)$/i.test(name) || seen.has(name.toLowerCase())) return false;
       if (!isPlannedOp(name)) return false;
+      // Sub-Contract / outsourced operations are not machine-scheduled → not offered here
+      // (Configure Work Order's process type wins over an older job card made as in-house)
+      const planOp = planByName(name.replace(SETUP_RE, '').trim()) || planByName(name);
+      if (/out|sub|vendor|job/i.test(String(o.processType || '')) || /sub|out/i.test(String(planOp?.process_type || ''))) return false;
       seen.add(name.toLowerCase());
       return true;
     })

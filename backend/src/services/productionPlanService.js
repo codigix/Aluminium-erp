@@ -61,6 +61,17 @@ const applyPlanOperationOverrides = async (planId, operations, context = {}) => 
     throw e;
   }
   if (!rows.length) return operations;
+  // names of the subcontractors used by the plan's Sub-Contract operations
+  const subNames = new Map();
+  const subIds = [...new Set(rows.map(r => Number(r.subcontractor_id)).filter(Boolean))];
+  if (subIds.length) {
+    try {
+      const [subs] = await pool.query('SELECT id, subcontractor_name FROM subcontractors WHERE id IN (?)', [subIds]);
+      subs.forEach(s => subNames.set(Number(s.id), s.subcontractor_name));
+    } catch (e) {
+      if (e.code !== 'ER_NO_SUCH_TABLE') throw e;
+    }
+  }
   const edits = new Map(rows.filter(r => r.op_ref).map(r => [r.op_ref, r]));
   const result = operations.map(op => {
     const ov = op.op_ref ? edits.get(op.op_ref) : null;
@@ -72,6 +83,9 @@ const applyPlanOperationOverrides = async (planId, operations, context = {}) => 
     out.end_at = toPlanDt(ov.end_at);
     out.planned_qty = ov.planned_qty !== null && ov.planned_qty !== undefined ? parseFloat(ov.planned_qty) : null;
     out.lot_no = ov.lot_no ? Number(ov.lot_no) : null;
+    out.subcontractor_id = ov.subcontractor_id ? Number(ov.subcontractor_id) : null;
+    out.subcontractor_name = ov.subcontractor_id ? (subNames.get(Number(ov.subcontractor_id)) || null) : null;
+    out.vendor_rate = ov.vendor_rate !== null && ov.vendor_rate !== undefined ? parseFloat(ov.vendor_rate) : null;
     return out;
   });
   rows.filter(r => !r.op_ref).forEach(r => {
@@ -94,6 +108,10 @@ const applyPlanOperationOverrides = async (planId, operations, context = {}) => 
       planned_qty: r.planned_qty !== null && r.planned_qty !== undefined ? parseFloat(r.planned_qty) : null,
       // plan (lot) of this operation in Configure Work Order: Plan 1, Plan 2 … (null = saved before plans existed)
       lot_no: r.lot_no ? Number(r.lot_no) : null,
+      // Sub-Contract: subcontractor (Subcontractor Master) and rate per unit
+      subcontractor_id: r.subcontractor_id ? Number(r.subcontractor_id) : null,
+      subcontractor_name: r.subcontractor_id ? (subNames.get(Number(r.subcontractor_id)) || null) : null,
+      vendor_rate: r.vendor_rate !== null && r.vendor_rate !== undefined ? parseFloat(r.vendor_rate) : null,
       base_time: 0,
       net_time: 0,
       source_item: r.source_item || context.sourceItem || 'Main Item',
@@ -152,16 +170,23 @@ const savePlanOperation = async (planId, data = {}) => {
   const name = String(data.operation_name || '').trim();
   if (!name) { const e = new Error('Operation name is required'); e.statusCode = 400; throw e; }
   const num = (v) => (v === '' || v === null || v === undefined || !Number.isFinite(parseFloat(v)) ? 0 : Math.max(0, parseFloat(v)));
-  const startAt = fromPlanDt(data.start_at);
-  const endAt = fromPlanDt(data.end_at);
+  // Sub-Contract (outsourced): done outside by the subcontractor, so it has no times — no net / setup time, no start / end
+  const isSub = /sub|out/i.test(String(data.process_type || ''));
+  const startAt = isSub ? null : fromPlanDt(data.start_at);
+  const endAt = isSub ? null : fromPlanDt(data.end_at);
   if (startAt && endAt && endAt <= startAt) { const e = new Error('End time must be after the start time'); e.statusCode = 400; throw e; }
   const values = [
     name, data.workstation || null, data.process_type || 'In-House',
-    num(data.cycle_time_min), num(data.setup_time_min), num(data.hourly_rate),
+    isSub ? 0 : num(data.cycle_time_min), isSub ? 0 : num(data.setup_time_min), num(data.hourly_rate),
     startAt, endAt,
     // planned qty of this setup (null = the plan qty)
     Number.isFinite(parseFloat(data.planned_qty)) && parseFloat(data.planned_qty) > 0 ? parseFloat(data.planned_qty) : null
   ];
+  // Sub-Contract only: subcontractor (Subcontractor Master) and rate per unit; In-House saves none
+  values.push(
+    isSub && parseInt(data.subcontractor_id) > 0 ? parseInt(data.subcontractor_id) : null,
+    isSub && Number.isFinite(parseFloat(data.vendor_rate)) ? Math.max(0, parseFloat(data.vendor_rate)) : null
+  );
   // plan (lot) number of the row in Configure Work Order; null keeps what is saved
   const lotNo = parseInt(data.lot_no) > 0 ? parseInt(data.lot_no) : null;
   const opRef = data.op_ref && !String(data.op_ref).startsWith('ADD:') ? String(data.op_ref) : null;
@@ -173,7 +198,7 @@ const savePlanOperation = async (planId, data = {}) => {
     if (existing) {
       await pool.query(
         `UPDATE production_plan_op_overrides SET operation_name = ?, workstation = ?, process_type = ?, cycle_time_min = ?, setup_time_min = ?, hourly_rate = ?,
-         start_at = ?, end_at = ?, planned_qty = ?, lot_no = COALESCE(?, lot_no)
+         start_at = ?, end_at = ?, planned_qty = ?, subcontractor_id = ?, vendor_rate = ?, lot_no = COALESCE(?, lot_no)
          ${addedId ? ', source_item = COALESCE(?, source_item)' : ''} WHERE id = ?`,
         addedId ? [...values, lotNo, data.source_item || null, existing.id] : [...values, lotNo, existing.id]
       );
@@ -183,8 +208,8 @@ const savePlanOperation = async (planId, data = {}) => {
   }
   const [[mx]] = await pool.query('SELECT COALESCE(MAX(sort_order), 0) m FROM production_plan_op_overrides WHERE plan_id = ?', [planId]);
   const [res] = await pool.query(
-    `INSERT INTO production_plan_op_overrides (plan_id, op_ref, operation_name, workstation, process_type, cycle_time_min, setup_time_min, hourly_rate, start_at, end_at, planned_qty, lot_no, source_item, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO production_plan_op_overrides (plan_id, op_ref, operation_name, workstation, process_type, cycle_time_min, setup_time_min, hourly_rate, start_at, end_at, planned_qty, subcontractor_id, vendor_rate, lot_no, source_item, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [planId, opRef, ...values, lotNo, opRef ? null : (data.source_item || null), Number(mx.m) + 1]
   );
   return { id: res.insertId };

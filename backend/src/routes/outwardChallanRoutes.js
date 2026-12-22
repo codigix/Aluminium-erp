@@ -8,7 +8,11 @@ const upload = require('../middleware/upload');
 router.get('/', authenticate, async (req, res) => {
   try {
     const [challans] = await pool.execute(`
-      SELECT oc.*, v.vendor_name, jc.job_card_no, wo.wo_number 
+      SELECT oc.*, v.vendor_name, jc.job_card_no, wo.wo_number,
+             COALESCE(NULLIF(jc.vendor_rate, 0),
+               (SELECT o.vendor_rate FROM production_plan_op_overrides o
+                 WHERE o.plan_id = wo.plan_id AND o.operation_name COLLATE utf8mb4_unicode_ci = jc.operation_name COLLATE utf8mb4_unicode_ci AND o.vendor_rate IS NOT NULL
+                 ORDER BY o.id DESC LIMIT 1)) AS wo_vendor_rate
       FROM outward_challans oc
       JOIN vendors v ON oc.vendor_id = v.id
       JOIN job_cards jc ON oc.job_card_id = jc.id

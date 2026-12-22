@@ -135,7 +135,7 @@ const Challans = () => {
           inwardItems: [],
           vendorInvoice: null
         });
-        fetchInwardItems(challan.job_card_id, challan.id);
+        fetchInwardItems(challan.job_card_id, challan.id, challan.wo_vendor_rate);
         setIsInwardModalOpen(true);
       }
     } else {
@@ -158,7 +158,7 @@ const Challans = () => {
     vendorInvoice: null
   });
 
-  const fetchInwardItems = async (jobCardId, challanId = null) => {
+  const fetchInwardItems = async (jobCardId, challanId = null, defaultRate = null) => {
     try {
       const token = localStorage.getItem('authToken');
       
@@ -188,7 +188,8 @@ const Challans = () => {
           return {
             ...item,
             release_qty: matched ? matched.received_qty : (parseFloat(item.release_qty) || parseFloat(item.required_qty) || 0),
-            rate: matched ? matched.rate : 0
+            // not yet received: prefill the subcontract rate set in Configure Work Order
+            rate: matched ? matched.rate : (parseFloat(defaultRate) || 0)
           };
         });
 
@@ -446,44 +447,80 @@ const Challans = () => {
     return new Date(date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
   };
 
+  // display-only status styling (status values themselves are unchanged)
+  const OUT_STATUS = {
+    DISPATCHED: { text: 'Awaiting Return', cls: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-amber-500' },
+    RECEIVED: { text: 'Received', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200', dot: 'bg-emerald-500' }
+  };
+  const StatusPill = ({ value }) => {
+    const s = OUT_STATUS[value] || { text: value ? String(value).replace(/_/g, ' ') : 'Pending', cls: 'bg-slate-50 text-slate-600 border-slate-200', dot: 'bg-slate-400' };
+    return (
+      <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap ${s.cls}`}>
+        <span className={`w-1.5 h-1.5 rounded-full ${s.dot}`} />{s.text}
+      </span>
+    );
+  };
+  const initials = (name) => String(name || '?').trim().split(/\s+/).slice(0, 2).map(w => w[0]).join('').toUpperCase();
+
   const outwardColumns = [
-    { label: 'Challan No', key: 'challan_number', className: ' text-indigo-600' },
-    { label: 'Job Card', key: 'job_card_no' },
-    { label: 'Vendor', key: 'vendor_name' },
-    { label: 'Operation', key: 'operation_name' },
-    { label: 'Dispatch Qty', key: 'dispatch_qty', render: (val) => `${parseFloat(val || 0).toFixed(2)} units` },
-    { label: 'Dispatch Date', key: 'dispatch_date', render: (val) => formatDate(val) },
-    { label: 'Status', key: 'status', render: (val) => (
-      <StatusBadge 
-        status={val === 'RECEIVED' ? 'APPROVED' : (val === 'DISPATCHED' ? 'IN_PROGRESS' : 'PENDING')} 
-        text={val} 
-      />
+    { label: 'Challan', key: 'challan_number', render: (val, row) => (
+      <div className="min-w-0">
+        <div className="font-medium text-indigo-600 whitespace-nowrap">{val}</div>
+        <div className="text-[11px] text-slate-400 whitespace-nowrap">{row.wo_number ? `${row.wo_number} · ` : ''}{row.job_card_no}</div>
+      </div>
     )},
+    { label: 'Subcontractor', key: 'vendor_name', render: (val) => (
+      <div className="flex items-center gap-2">
+        <span className="w-7 h-7 shrink-0 rounded-full bg-indigo-50 text-indigo-600 text-[11px] font-semibold flex items-center justify-center">{initials(val)}</span>
+        <span className="text-slate-800 capitalize">{val}</span>
+      </div>
+    )},
+    { label: 'Operation', key: 'operation_name', render: (val) => (
+      <span className="inline-block px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-xs whitespace-nowrap">{val || '—'}</span>
+    )},
+    { label: 'Dispatch Qty', key: 'dispatch_qty', className: 'text-right', render: (val) => (
+      <span className="font-medium text-slate-800">{parseFloat(val || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })} <span className="text-[11px] text-slate-400 font-normal">units</span></span>
+    )},
+    { label: 'Dispatch Date', key: 'dispatch_date', render: (val, row) => (
+      <div className="whitespace-nowrap">
+        <div className="text-slate-700">{formatDate(val)}</div>
+        {row.expected_return_date && <div className="text-[11px] text-slate-400">Return by {formatDate(row.expected_return_date)}</div>}
+      </div>
+    )},
+    { label: 'Status', key: 'status', render: (val) => <StatusPill value={val} /> },
     { label: 'Actions', key: 'id', className: 'text-right', render: (_, row) => (
-      <div className="flex items-center justify-end gap-1">
-        <button onClick={() => { navigate(`${deptPrefix}/sub-contract-challans/${activeTab}/details?id=${row.id}`); }} className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded" title="View Details">
+      <div className="flex items-center justify-end gap-1.5">
+        {row.status === 'DISPATCHED' && (
+          <button
+            onClick={() => {
+              navigate(`${deptPrefix}/sub-contract-challans/outward/record-inward?id=${row.id}`);
+            }}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-700 rounded-md shadow-sm whitespace-nowrap"
+            title="Record Inward Challan"
+          >
+            <Package className="w-3.5 h-3.5" />
+            Record Inward Challan
+          </button>
+        )}
+        <button onClick={() => { navigate(`${deptPrefix}/sub-contract-challans/${activeTab}/details?id=${row.id}`); }} className="p-1.5 text-slate-500 border border-slate-200 hover:text-indigo-600 hover:border-indigo-200 hover:bg-indigo-50 rounded-md" title="View Details">
           <Eye className="w-4 h-4" />
         </button>
-        <button 
-          onClick={() => handleDownloadPDF(row.id, row.challan_number)} 
-          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded" 
+        <button
+          onClick={() => handleDownloadPDF(row.id, row.challan_number)}
+          className="p-1.5 text-slate-500 border border-slate-200 hover:text-indigo-600 hover:border-indigo-200 hover:bg-indigo-50 rounded-md"
           title="Download PDF"
         >
           <Download className="w-4 h-4" />
         </button>
-        {row.status === 'DISPATCHED' && (
-          <button 
-            onClick={() => {
-              navigate(`${deptPrefix}/sub-contract-challans/outward/record-inward?id=${row.id}`);
-            }} 
-            className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded"
-            title="Record Inward Receipt"
-          >
-            <Package className="w-4 h-4" />
-          </button>
-        )}
       </div>
     )}
+  ];
+
+  const outStats = [
+    { label: 'Total Challans', value: outwardChallans.length, icon: Send, cls: 'text-indigo-600 bg-indigo-50' },
+    { label: 'Awaiting Return', value: outwardChallans.filter(c => c.status === 'DISPATCHED').length, icon: Truck, cls: 'text-amber-600 bg-amber-50' },
+    { label: 'Received', value: outwardChallans.filter(c => c.status === 'RECEIVED').length, icon: CheckCircle, cls: 'text-emerald-600 bg-emerald-50' },
+    { label: 'Qty with Subcontractors', value: outwardChallans.filter(c => c.status === 'DISPATCHED').reduce((s, c) => s + (parseFloat(c.dispatch_qty) || 0), 0).toLocaleString('en-IN', { maximumFractionDigits: 2 }), icon: Package, cls: 'text-sky-600 bg-sky-50' }
   ];
 
   const inwardColumns = [
@@ -532,7 +569,7 @@ const Challans = () => {
     : inwardChallans.filter(c => c.inward_number.toLowerCase().includes(searchTerm.toLowerCase()) || c.vendor_name.toLowerCase().includes(searchTerm.toLowerCase()));
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-3">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h1 className="text-xl  text-slate-900">Subcontracting Challans</h1>
@@ -555,8 +592,22 @@ const Challans = () => {
         </div>
       </div>
 
+      {activeTab === 'outward' && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {outStats.map(s => (
+            <div key={s.label} className="flex items-center gap-3 p-3 bg-white border border-slate-200 rounded-lg">
+              <span className={`w-9 h-9 rounded-lg flex items-center justify-center ${s.cls}`}><s.icon className="w-4 h-4" /></span>
+              <div>
+                <div className="text-lg font-semibold text-slate-900 leading-tight">{s.value}</div>
+                <div className="text-[11px] text-slate-500">{s.label}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       <Card className="overflow-hidden border-slate-200">
-        <DataTable 
+        <DataTable
           columns={activeTab === 'outward' ? outwardColumns : (activeTab === 'delivery-challan' ? deliveryColumns : inwardColumns)}
           data={filteredData}
           loading={loading}

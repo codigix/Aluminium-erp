@@ -112,6 +112,14 @@ const getPendingPlanOperations = async (req, res) => {
 };
 
 // Adds those operations as job cards to each item's existing work order (no new work order)
+const getPlanJobCards = async (req, res) => {
+  try {
+    res.json(await workOrderService.getPlanJobCards(req.params.planId));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
 const addPlanOperationsToWorkOrders = async (req, res) => {
   try {
     const result = await workOrderService.addPlanOperationsToWorkOrders(req.params.planId);
@@ -128,6 +136,7 @@ module.exports = {
   createWorkOrdersFromPlan,
   getPendingPlanOperations,
   addPlanOperationsToWorkOrders,
+  getPlanJobCards,
   updateStatus,
   getNextWoNumber,
   deleteWorkOrder,

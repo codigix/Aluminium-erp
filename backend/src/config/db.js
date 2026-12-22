@@ -1090,6 +1090,61 @@ const ensureStockColumns = async () => {
     } catch (e) {
       if (e.code !== 'ER_NO_SUCH_TABLE') console.error('production_plan_op_overrides.lot_no column sync failed:', e.message);
     }
+    // Configure Work Order: subcontractor (vendor) and vendor rate per unit of a Sub-Contract operation (NULL = In-House)
+    // Production › Subcontractor Master (separate from purchase suppliers)
+    try {
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS subcontractors (
+          id INT NOT NULL AUTO_INCREMENT,
+          subcontractor_code VARCHAR(50) NULL,
+          subcontractor_name VARCHAR(255) NOT NULL,
+          contact_person VARCHAR(150) NULL,
+          phone VARCHAR(30) NULL,
+          email VARCHAR(255) NULL,
+          gstin VARCHAR(20) NULL,
+          address VARCHAR(500) NULL,
+          services VARCHAR(500) NULL,
+          default_rate DECIMAL(12,2) NULL,
+          lead_time_days INT NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+          remarks VARCHAR(500) NULL,
+          created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (id),
+          UNIQUE INDEX uq_subcontractor_code (subcontractor_code),
+          INDEX idx_subcontractor_status (status)
+        ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+      `);
+    } catch (e) {
+      console.error('subcontractors table sync failed:', e.message);
+    }
+    // Subcontractor Master: vendor used for its outward challans (NULL = not linked)
+    try {
+      const [sv] = await connection.query(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'subcontractors' AND COLUMN_NAME = 'vendor_id'"
+      );
+      if (sv.length === 0) {
+        await connection.query('ALTER TABLE subcontractors ADD COLUMN `vendor_id` INT NULL');
+        console.log('subcontractors.vendor_id column added');
+      }
+    } catch (e) {
+      if (e.code !== 'ER_NO_SUCH_TABLE') console.error('subcontractors.vendor_id column sync failed:', e.message);
+    }
+    // Configure Work Order: subcontractor (Subcontractor Master), vendor id (unused now) and rate per unit of a Sub-Contract operation
+    for (const [col, type] of [['vendor_id', 'INT NULL'], ['vendor_rate', 'DECIMAL(12,2) NULL'], ['subcontractor_id', 'INT NULL']]) {
+      try {
+        const [vc] = await connection.query(
+          "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'production_plan_op_overrides' AND COLUMN_NAME = ?",
+          [col]
+        );
+        if (vc.length === 0) {
+          await connection.query(`ALTER TABLE production_plan_op_overrides ADD COLUMN \`${col}\` ${type}`);
+          console.log(`production_plan_op_overrides.${col} column added`);
+        }
+      } catch (e) {
+        if (e.code !== 'ER_NO_SUCH_TABLE') console.error(`production_plan_op_overrides.${col} column sync failed:`, e.message);
+      }
+    }
 
     // Delivery Challan print: user edits per outward challan (print only)
     try {

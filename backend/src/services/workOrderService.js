@@ -722,8 +722,10 @@ const pendingPlanOperations = async (planId, conn = pool) => {
   let added = [];
   try {
     [added] = await conn.query(
-      `SELECT operation_name, process_type, workstation, cycle_time_min, setup_time_min, hourly_rate, source_item
-       FROM production_plan_op_overrides WHERE plan_id = ? AND op_ref IS NULL ORDER BY sort_order ASC, id ASC`,
+      `SELECT o.operation_name, o.process_type, o.workstation, o.cycle_time_min, o.setup_time_min, o.hourly_rate, o.source_item, o.vendor_rate,
+              s.subcontractor_name, s.subcontractor_code
+       FROM production_plan_op_overrides o LEFT JOIN subcontractors s ON s.id = o.subcontractor_id
+       WHERE o.plan_id = ? AND o.op_ref IS NULL ORDER BY o.sort_order ASC, o.id ASC`,
       [planId]
     );
   } catch (e) {
@@ -760,7 +762,8 @@ const pendingPlanOperations = async (planId, conn = pool) => {
       done.add(n);
       if (!have.has(n)) { missing.push(o); return; }
       const card = woCards.find((c) => norm(c.operation_name) === n);
-      if (card && String(card.status || '').toUpperCase() === 'PENDING'
+      // a Sub-Contract operation has no times → never a time update
+      if (card && !/sub|out/i.test(String(o.process_type || '')) && String(card.status || '').toUpperCase() === 'PENDING'
         && (num(card.cycle_time) !== num(o.cycle_time_min) || num(card.setup_time) !== num(o.setup_time_min))) {
         updates.push({ ...o, job_card_id: card.id });
       }
@@ -782,6 +785,21 @@ const getPendingPlanOperations = async (planId) =>
   }));
 
 // Adds a job card for each pending operation to its item's existing work order (same values as when a work order is made)
+// Read only: the job cards of a plan's work orders (Configure Work Order opens a Sub-Contract operation's
+// Outward Challan on its job card)
+const getPlanJobCards = async (planId) => {
+  const [rows] = await pool.query(
+    `SELECT jc.id, jc.job_card_no, jc.work_order_id, wo.wo_number, wo.item_code, jc.operation_name, jc.status,
+            jc.execution_mode, jc.planned_qty, jc.produced_qty, jc.vendor_id,
+            (SELECT id FROM outward_challans WHERE job_card_id = jc.id ORDER BY created_at DESC LIMIT 1) AS outward_challan_id,
+            (SELECT SUM(dispatch_qty) FROM outward_challans WHERE job_card_id = jc.id) AS dispatch_qty
+     FROM job_cards jc JOIN work_orders wo ON wo.id = jc.work_order_id
+     WHERE wo.plan_id = ? ORDER BY jc.work_order_id ASC, jc.sequence_no ASC, jc.id ASC`,
+    [planId]
+  );
+  return rows;
+};
+
 const addPlanOperationsToWorkOrders = async (planId) => {
   const connection = await pool.getConnection();
   try {
@@ -806,14 +824,20 @@ const addPlanOperationsToWorkOrders = async (planId) => {
         const jcNo = await generateJobCardNo(connection);
         await connection.execute(
           `INSERT INTO job_cards
-           (job_card_no, work_order_id, operation_id, workstation_id, planned_qty, status, std_time, time_uom, hourly_rate, operation_name, execution_type, execution_mode, sequence_no, target_warehouse_id, cycle_time, setup_time)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (job_card_no, work_order_id, operation_id, workstation_id, planned_qty, status, std_time, time_uom, hourly_rate, operation_name, execution_type, execution_mode, sequence_no, target_warehouse_id, cycle_time, setup_time, vendor_rate, remarks)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             jcNo, p.workOrderId, masterOps[0]?.id || null, masterWs[0]?.id || null,
             parseFloat(p.quantity || 1), 'PENDING', stdTime, timeUom,
             parseFloat(op.hourly_rate) || masterOps[0]?.hourly_rate || 0,
-            op.operation_name, op.process_type || 'In-House', 'In-house', ++seq, null,
-            cycle, parseFloat(op.setup_time_min) || 0
+            // a Sub-Contract operation becomes an Outsource job card with its subcontractor and vendor rate
+            op.operation_name, op.process_type || 'In-House', /sub|out/i.test(String(op.process_type || '')) ? 'Outsource' : 'In-house', ++seq, null,
+            cycle, parseFloat(op.setup_time_min) || 0,
+            /sub|out/i.test(String(op.process_type || '')) && op.vendor_rate !== null && op.vendor_rate !== undefined ? parseFloat(op.vendor_rate) : null,
+            // subcontractor from the Subcontractor Master, noted on the job card (its vendor field stays for purchase suppliers)
+            /sub|out/i.test(String(op.process_type || '')) && op.subcontractor_name
+              ? `Subcontractor: ${op.subcontractor_name}${op.subcontractor_code ? ` (${op.subcontractor_code})` : ''}`
+              : null
           ]
         );
         count++;
@@ -1035,6 +1059,7 @@ module.exports = {
   createWorkOrdersFromPlan,
   getPendingPlanOperations,
   addPlanOperationsToWorkOrders,
+  getPlanJobCards,
   createWorkOrder,
   getWorkOrderById,
   updateWorkOrderStatus,
