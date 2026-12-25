@@ -260,22 +260,25 @@ const btnPrimary = 'h-8 px-3 text-xs rounded-md bg-indigo-600 text-white hover:b
 const btnGhost = 'h-8 px-2.5 text-xs rounded-md border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center gap-1';
 
 // Minutes box: type 0–59 (saved when you leave the box or press Enter); arrow keys step by 1
-const MinuteInput = ({ value, onChange, live = false }) => {
+// (also the typed hour of Time12, with min 1 / max 12)
+const MinuteInput = ({ value, onChange, live = false, min = 0, max = 59, title = 'Minutes (00–59)', className = 'w-11 text-center' }) => {
   const [draft, setDraft] = useState(null);
+  // below the minimum (hour empty or 0) = not a value: the old one stays
+  const apply = (v) => { if (Number(v) >= min) onChange(Math.min(Number(v), max)); };
   const commit = () => {
     if (draft === null) return;
-    const n = Math.min(Math.max(Number(draft) || 0, 0), 59);
     setDraft(null);
-    onChange(n);
+    apply(draft);
   };
-  const step = (d) => onChange((Number(value) + d + 60) % 60);
+  const span = max - min + 1;
+  const step = (d) => onChange(((Number(value) - min + d + span) % span) + min);
   return (
     <input
       type="text"
       inputMode="numeric"
       maxLength={2}
-      title="Minutes (00–59)"
-      className={`${inputCls} w-11 text-center`}
+      title={title}
+      className={`${inputCls} ${className}`}
       value={draft ?? String(value).padStart(2, '0')}
       onFocus={(e) => e.target.select()}
       onChange={(e) => {
@@ -283,7 +286,7 @@ const MinuteInput = ({ value, onChange, live = false }) => {
         // live: once both digits are typed the value is used at once (no need to click outside)
         if (live && v !== '') {
           // every digit counts at once ("5" = 05); a second digit finishes the entry
-          onChange(Math.min(Number(v), 59));
+          apply(v);
           setDraft(v.length === 2 ? null : v);
         } else setDraft(v);
       }}
@@ -298,7 +301,8 @@ const MinuteInput = ({ value, onChange, live = false }) => {
 };
 
 // 12-hour time picker (hour, minute, AM/PM): value and onChange use 'HH:MM' (24-hour) like a time input
-const Time12 = ({ value, onChange, className = '', live = false }) => {
+// typeHour: the hour can be typed too; its arrow still opens the list
+const Time12 = ({ value, onChange, className = '', live = false, typeHour = false }) => {
   const [h = '08', m = '00'] = String(value || '08:00').split(':');
   const h24 = Number(h) || 0;
   const pm = h24 >= 12;
@@ -308,11 +312,20 @@ const Time12 = ({ value, onChange, className = '', live = false }) => {
     onChange(`${String(hh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`);
   };
   const sel = `${inputCls} px-1`;
+  const hourList = (cls) => (
+    <select className={cls} aria-label="Hour" value={h12} onChange={(e) => emit(e.target.value, m, pm)}>
+      {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{String(n).padStart(2, '0')}</option>)}
+    </select>
+  );
   return (
     <span className={`inline-flex items-center gap-1 ${className}`}>
-      <select className={sel} value={h12} onChange={(e) => emit(e.target.value, m, pm)}>
-        {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{String(n).padStart(2, '0')}</option>)}
-      </select>
+      {typeHour ? (
+        <span className="relative inline-flex items-center">
+          <MinuteInput value={h12} live={live} min={1} max={12} title="Hour (1–12): type it or pick from the list" className="w-14 pl-2 pr-5" onChange={(nh) => emit(nh, m, pm)} />
+          <ChevronDown size={12} className="absolute right-1.5 text-slate-500 pointer-events-none" />
+          {hourList('absolute right-0 inset-y-0 w-5 opacity-0 cursor-pointer')}
+        </span>
+      ) : hourList(sel)}
       <span className="text-slate-400">:</span>
       {/* minutes: type them (00–59) instead of a long 60-item list */}
       <MinuteInput value={m} live={live} onChange={(nm) => emit(h12, nm, pm)} />
@@ -325,12 +338,12 @@ const Time12 = ({ value, onChange, className = '', live = false }) => {
 };
 
 // Date + 12-hour time: value and onChange use 'YYYY-MM-DDTHH:MM' like a datetime-local input
-const DateTime12 = ({ value, onChange, live = false }) => {
+const DateTime12 = ({ value, onChange, live = false, typeHour = false }) => {
   const [d = '', t = '08:00'] = String(value || '').split('T');
   return (
     <span className="flex items-center gap-1.5 flex-wrap">
       <input type="date" className={inputCls} value={d} onChange={(e) => e.target.value && onChange(`${e.target.value}T${t || '08:00'}`)} />
-      <Time12 value={t} live={live} onChange={(nt) => d && onChange(`${d}T${nt}`)} />
+      <Time12 value={t} live={live} typeHour={typeHour} onChange={(nt) => d && onChange(`${d}T${nt}`)} />
     </span>
   );
 };
@@ -531,7 +544,7 @@ const ProductionScheduling = () => {
   const [shiftOpen, setShiftOpen] = useState(false);
   // "Now" button: ON = show the NOW line and limit on-screen entries to the current time; OFF = no now limit (times entered manually)
   const [nowOn, setNowOn] = useState(() => {
-    try { return localStorage.getItem('productionScheduling.nowOn') === '1'; } catch { return false; }
+    try { return localStorage.getItem('productionScheduling.nowOn') !== '0'; } catch { return true; }
   });
   const toggleNow = () => setNowOn((v) => {
     const next = !v;
@@ -929,39 +942,36 @@ const ProductionScheduling = () => {
     return Math.max(viewStart, ...mine.map((j) => actual[j.id].end));
   };
   // Machines of this operation as set in Operation Master (e.g. Assembly Fitment -> only the Assembly Fitment workstation)
-  const ownMachines = selSetup && !isOutsource && selSetup.workstationIds?.length ? machines.filter((m) => selSetup.workstationIds.includes(m.id)) : [];
-  const sameType = selSetup && !isOutsource ? machines.filter((m) => m.type === selSetup.type) : [];
+  const machinesFor = (s) => {
+    if (!s || s.outsource) return [];
+    const own = s.workstationIds?.length ? machines.filter((m) => s.workstationIds.includes(m.id)) : [];
+    if (own.length) return own;
+    const sameType = machines.filter((m) => m.type === s.type);
+    return sameType.length ? sameType : machines;
+  };
+  const runsOn = (s, machineId) => machinesFor(s).some((m) => m.id === machineId);
+  // Opened from a machine row's "+ Plan": that machine is selected and only its operations are offered
+  const rowMachineId = urgentCtx ? null : presetMachineId;
   // Urgent job: the machine is fixed (the one whose running job is put on hold)
   const candidates = urgentCtx
     ? machines.filter((m) => m.id === urgentCtx.machineId)
-    : ownMachines.length
-      ? ownMachines
-      : sameType.length
-        ? sameType
-        : selSetup && !isOutsource
-          ? machines
-          : [];
+    : machinesFor(selSetup);
   const bestId = candidates.length ? [...candidates].sort((a, b) => machineFreeAt(a.id) - machineFreeAt(b.id))[0].id : '';
   const jobMachineId = urgentCtx
     ? urgentCtx.machineId
     : candidates.some((m) => String(m.id) === String(job.machineId))
       ? Number(job.machineId)
-      : presetMachineId && candidates.some((m) => m.id === presetMachineId)
+      : presetMachineId && (!selSetup || candidates.some((m) => m.id === presetMachineId))
         ? presetMachineId
         : bestId;
   useEffect(() => {
     if (!planOpen) return undefined;
     const onKey = (e) => {
-      if (e.key === 'Escape') { setPlanOpen(false); setUrgentCtx(null); }
+      if (e.key === 'Escape') { setPlanOpen(false); setUrgentCtx(null); setPresetMachineId(null); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [planOpen]);
-  const openPlan = (machineId = null) => {
-    setUrgentCtx(null);
-    setPresetMachineId(machineId);
-    setPlanOpen(true);
-  };
   // One operation can have several setups (Setup 1, Setup 2 ... Setup N), each with its own cycle time
   const rowsEff = useMemo(
     () =>
@@ -1067,6 +1077,11 @@ const ProductionScheduling = () => {
   const planClashes = rowsEff.map((_, i) => ({ opId: rowOperatorId(i), list: operatorClash(rowOperatorId(i), jobPreviews[i]?.start, jobPreviews[i]?.end, planExclude) }));
   const planBlocked = planClashes.find((c) => c.list.length > 0) || null;
   const setRow = (i, patch) => setSetupRows((prev) => prev.map((r, k) => (k === i ? { ...r, ...patch } : r)));
+  // A changed start moves the setups after it: they go back to Auto (start when the previous one ends)
+  const setRowStart = (i, startAt) => {
+    if (i === 0) setJob((prev) => ({ ...prev, startAt }));
+    setSetupRows((prev) => prev.map((x, k) => (k === i ? { ...x, startAt } : k > i ? { ...x, startAt: '' } : x)));
+  };
   const addSetupRow = () => setSetupRows((prev) => [...prev, { cycle: prev.length ? prev[prev.length - 1].cycle : '', setup: 0, qty: '', machineId: '' }]);
   const removeSetupRow = (i) => setSetupRows((prev) => prev.filter((_, k) => k !== i));
   const pickOperation = (name) => {
@@ -1347,9 +1362,29 @@ const ProductionScheduling = () => {
     setPresetMachineId(r.machineId);
     setPlanOpen(true);
   };
+  // Machine of a "+ Plan" pop-up (clicked row, or changed in 4): an operation that does not run on it is cleared
+  const pickRowMachine = (machineId) => {
+    const keep = !selSetup || runsOn(selSetup, machineId);
+    setPresetMachineId(machineId);
+    setJob((prev) => ({ ...prev, machineId: '', operatorId: '', ...(keep ? {} : { setup: '', startAt: '' }) }));
+    if (!keep) {
+      setSetupRows([]);
+      setPlanLot(null);
+    }
+  };
+  const openPlan = (machineId = null) => {
+    setUrgentCtx(null);
+    setPresetMachineId(null);
+    if (machineId) {
+      pickRowMachine(machineId);
+      setSetupRows((prev) => prev.map((r) => ({ ...r, machineId: '' }))); // left over from a pop-up closed earlier
+    }
+    setPlanOpen(true);
+  };
   const closePlan = () => {
     setPlanOpen(false);
     setUrgentCtx(null);
+    setPresetMachineId(null);
   };
   const moveJob = (id, direction) => run(() => api(`/jobs/${id}/move`, { method: 'POST', body: { direction } }));
   // Edit a planned job: the same fields as the Plan a job form (quantity, operator, machine, time per piece, setup, start time).
@@ -2035,7 +2070,7 @@ const ProductionScheduling = () => {
             onChange={pickOperationOrPlan}
             placeholder={job.woId && !setups.length ? (setupsError ? `Could not load operations: ${setupsError}` : 'No operations found for this work order') : 'Select setup…'}
             options={setups
-              .filter((s) => !isGroupedSetup(s))
+              .filter((s) => !isGroupedSetup(s) && (!rowMachineId || runsOn(s, rowMachineId)))
               .flatMap((s) => {
                 // an operation with Plan 1, Plan 2 … (Configure Work Order): one entry per plan, each scheduled on its own;
                 // plans already scheduled are not listed
@@ -2069,6 +2104,9 @@ const ProductionScheduling = () => {
               .sort((a, b) => Number(a.full) - Number(b.full))}
           />
         </label>
+        {rowMachineId && setups.length > 0 && !setups.some((s) => runsOn(s, rowMachineId)) && (
+          <span className="block -mt-1 text-[10px] text-amber-700">No operation of this part runs on <b>{machineName(rowMachineId)}</b>. Choose another machine in <b>4 Machine</b>.</span>
+        )}
         {/* the picked production plan (Plan 1, Plan 2 … from Configure Work Order) and how far the plans are scheduled */}
         {selWo && selSetup && planLot != null && (selSetup.plans || []).length > 1 && (() => {
           const list = planStatusList(selSetup);
@@ -2148,11 +2186,11 @@ const ProductionScheduling = () => {
         ) : (
           <label className="block"><b className="text-indigo-600">4</b> Machine
             <SearchSelect
-              disabled={!candidates.length}
+              disabled={!rowMachineId && !candidates.length}
               value={jobMachineId}
-              onChange={(v) => setJob({ ...job, machineId: v, operatorId: '' })}
+              onChange={(v) => (rowMachineId ? pickRowMachine(Number(v)) : setJob({ ...job, machineId: v, operatorId: '' }))}
               placeholder="—"
-              options={candidates.map((m) => ({ value: m.id, label: `${m.name} • free ${stamp(machineFreeAt(m.id))}${m.id === bestId ? ' ★' : ''}` }))}
+              options={(rowMachineId ? machines : candidates).map((m) => ({ value: m.id, label: `${m.name} • free ${stamp(machineFreeAt(m.id))}${m.id === bestId ? ' ★' : ''}` }))}
             />
           </label>
         )}
@@ -2239,15 +2277,15 @@ const ProductionScheduling = () => {
                         <td className="px-1 py-2">
                           {/* Start of this setup — fetched from the production plan; Setup 1 = the Start time in 6. End = start + final time */}
                           <div className="rounded-md border border-blue-300 bg-blue-50 px-1 py-1 [&>span]:flex-nowrap [&>span]:gap-0.5 [&_select]:h-7 [&_select]:text-[11px] [&_input]:h-7 [&_input]:text-[11px] [&_input]:px-1 [&_input[type=date]]:w-[108px]">
-                            <DateTime12
+                            <DateTime12 live typeHour
                               value={(i === 0 ? job.startAt : r.startAt) || (jobPreviews[i] ? toInputDt(jobPreviews[i].start) : '')}
-                              onChange={(v) => (i === 0 ? setJob({ ...job, startAt: v }) : setRow(i, { startAt: v }))}
+                              onChange={(v) => setRowStart(i, v)}
                             />
                           </div>
                           <div className="mt-1 flex items-center gap-1 text-[11px] text-slate-600">
                             <Clock size={11} className="text-indigo-400" />
                             <span>ends <b className="text-indigo-800">{jobPreviews[i] ? dtLabel(jobPreviews[i].end) : '—'}</b></span>
-                            {i > 0 && r.startAt && <button className="ml-auto text-[10px] text-indigo-600 hover:underline" onClick={() => setRow(i, { startAt: '' })}>Auto</button>}
+                            {i > 0 && r.startAt && <button className="ml-auto text-[10px] text-indigo-600 hover:underline" onClick={() => setRowStart(i, '')}>Auto</button>}
                           </div>
                         </td>
                         <td className="py-2 text-center">
@@ -2280,7 +2318,7 @@ const ProductionScheduling = () => {
               return (
                 <div className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] text-slate-600">
                   From production plan: start <b>{st ? fmt(st) : '—'}</b> → end <b>{en ? fmt(en) : '—'}</b>
-                  {st && job.startAt !== st && <button className="ml-2 text-indigo-600 hover:underline" onClick={() => setJob({ ...job, startAt: st })}>Use plan start</button>}
+                  {st && job.startAt !== st && <button className="ml-2 text-indigo-600 hover:underline" onClick={() => setRowStart(0, st)}>Use plan start</button>}
                 </div>
               );
             })()}
@@ -2292,7 +2330,7 @@ const ProductionScheduling = () => {
                     <span className="block text-amber-700">The machine is busy until {dtLabel(jobPreviews[0].start)}, so the job starts then.</span>
                   )}
                 </span>
-                {job.startAt && <button className="shrink-0 text-indigo-600 hover:underline" onClick={() => setJob({ ...job, startAt: '' })}>Auto</button>}
+                {job.startAt && <button className="shrink-0 text-indigo-600 hover:underline" onClick={() => setRowStart(0, '')}>Auto</button>}
               </div>
             )}
           </div>
@@ -2829,7 +2867,7 @@ const ProductionScheduling = () => {
         <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-4 overflow-y-auto" onClick={closePlan}>
           <div className="relative w-full max-w-[1320px] my-6" onClick={(e) => e.stopPropagation()}>
             <button className="absolute right-3 top-2 z-10 p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100" onClick={closePlan} title="Close"><X size={18} /></button>
-            {presetMachineId && <div className="mb-2 text-xs text-white/90">Planning on <b>{machineName(presetMachineId)}</b> (pick a setup of the same machine type)</div>}
+            {presetMachineId && <div className="mb-2 text-xs text-white/90">Planning on <b>{machineName(presetMachineId)}</b></div>}
             <div className="shadow-2xl rounded-xl">{planJobFormFor(true)}</div>
           </div>
         </div>

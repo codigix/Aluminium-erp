@@ -5592,7 +5592,9 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                   // Workstation and Rate/Hr are hidden on this screen (display only — their values are still
                   // filled from the Operation Master and saved as before). Set to true to show them again.
                   const SHOW_WS_RATE = false;
-                  const colCount = SHOW_WS_RATE ? 10 : 8;
+                  // Start / End columns are hidden too (list and operation form); the times are still worked out and saved as before
+                  const SHOW_START_END = false;
+                  const colCount = 6 + (SHOW_WS_RATE ? 2 : 0) + (SHOW_START_END ? 2 : 0);
                   // Execution time = (unit qty × net time) + (unit qty × setup time)
                   const planQty = parseFloat(selectedPlanConfig?.target_qty) || 1;
                   const netMinOf = (op) => parseFloat(op.cycle_time_min) || (parseFloat(op.net_time || op.base_time || 0) * 60);
@@ -5684,7 +5686,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                   }
                   const fmtDate = (d) => d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
                   const fmtTime = (d) => d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-                  const dtCell = (d, cls = '') => (
+                  const dtCell = (d, cls = '') => SHOW_START_END && (
                     <td className={`py-2.5 px-3 text-right whitespace-nowrap ${cls}`}>
                       {d ? (<><div className="text-slate-900">{fmtTime(d)}</div><div className="text-[11px] text-slate-600">{fmtDate(d)}</div></>) : <span className="text-slate-400">—</span>}
                     </td>
@@ -6020,8 +6022,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                                     <th className={`${th} text-right`}>Net Time<br />(min/unit)</th>
                                     <th className={`${th} text-right`}>Setup<br />(min)</th>
                                     <th className={`${th} text-right text-indigo-600`}>Exec. Time<br /><span className="font-normal text-slate-400">(qty {fmt(q)} × time)</span></th>
-                                    <th className={`${th} text-left`}>Start time</th>
-                                    <th className={`${th} text-left`}>End time</th>
+                                    {SHOW_START_END && <th className={`${th} text-left`}>Start time</th>}
+                                    {SHOW_START_END && <th className={`${th} text-left`}>End time</th>}
                                     <th className={`${th} min-w-[2rem]`} />
                                   </tr>
                                 </thead>
@@ -6043,20 +6045,20 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                                       </td>
                                       <td className={`${td} text-right whitespace-nowrap text-xs font-semibold text-indigo-600`}>{fmt(execWith(q, r))} min</td>
                                       {/* Start time: date + 12-hour time (hour, minutes, AM/PM) */}
-                                      <td className={`${td} whitespace-nowrap`}>
+                                      {SHOW_START_END && <td className={`${td} whitespace-nowrap`}>
                                         <span className="inline-flex items-center rounded-md border border-blue-300 bg-blue-50 px-1 py-0.5" title="Start date and time">
                                           <PlanDateTime12 shiftFirst value={r.startAt || toLocalInput(times[ri].s)} onChange={r.onStart} />
                                         </span>
-                                      </td>
+                                      </td>}
                                       {/* End time: Start + Execution Time by default, can be changed */}
-                                      <td className={`${td} whitespace-nowrap`}>
+                                      {SHOW_START_END && <td className={`${td} whitespace-nowrap`}>
                                         <span className="inline-flex items-center rounded-md border border-blue-300 bg-blue-50 px-1 py-0.5" title="End date and time">
                                           <PlanDateTime12 value={toLocalInput(times[ri].e)} onChange={r.onEnd} />
                                         </span>
                                         {r.endAt && (
                                           <button type="button" onClick={() => r.onEnd('')} className="ml-1.5 text-[10px] text-indigo-600 hover:underline" title="Back to Start + Execution Time">Auto</button>
                                         )}
-                                      </td>
+                                      </td>}
                                       <td className={`${td} text-center`}>
                                         {r.onRemove && (
                                           <button type="button" onClick={r.onRemove} className="p-1.5 text-rose-500 hover:bg-rose-50 rounded" title="Remove this setup (from every plan)">
@@ -6072,12 +6074,12 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                                     <tr>
                                       <td className={`${td} text-[11px] font-medium text-slate-600`} colSpan={3}>Total ({rows.length} setup{rows.length === 1 ? '' : 's'})</td>
                                       <td className={`${td} text-right whitespace-nowrap text-xs font-bold text-indigo-700`}>{fmt(total)} min</td>
-                                      <td className={`${td} whitespace-nowrap text-xs font-semibold text-slate-700`}>{fmtDate(times[0].s)}, {fmtTime(times[0].s)}</td>
-                                      <td className={`${td} whitespace-nowrap text-xs font-bold text-indigo-800`}>{fmtDate(times[times.length - 1].e)}, {fmtTime(times[times.length - 1].e)}</td>
+                                      {SHOW_START_END && <td className={`${td} whitespace-nowrap text-xs font-semibold text-slate-700`}>{fmtDate(times[0].s)}, {fmtTime(times[0].s)}</td>}
+                                      {SHOW_START_END && <td className={`${td} whitespace-nowrap text-xs font-bold text-indigo-800`}>{fmtDate(times[times.length - 1].e)}, {fmtTime(times[times.length - 1].e)}</td>}
                                       <td className={td} />
                                     </tr>
                                     <tr>
-                                      <td className="px-2 pb-1.5 text-[11px] text-slate-600" colSpan={7}>
+                                      <td className="px-2 pb-1.5 text-[11px] text-slate-600" colSpan={SHOW_START_END ? 7 : 5}>
                                         ℹ Starts <b>{fmtDate(times[0].s)}, {fmtTime(times[0].s)}</b> + {fmt(Math.round((times[times.length - 1].e - times[0].s) / 60000))} min = ends <b>{fmtDate(times[times.length - 1].e)}, {fmtTime(times[times.length - 1].e)}</b>
                                       </td>
                                     </tr>
@@ -6375,8 +6377,8 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                       <th className="py-2.5 px-3 font-semibold text-right">Net Time (M/U)</th>
                       <th className="py-2.5 px-3 font-semibold text-right">Setup (min)</th>
                       <th className="py-2.5 px-3 font-semibold text-right">Execution Time</th>
-                      <th className="py-2.5 px-3 font-semibold text-right">Start</th>
-                      <th className="py-2.5 px-3 font-semibold text-right">End</th>
+                      {SHOW_START_END && <th className="py-2.5 px-3 font-semibold text-right">Start</th>}
+                      {SHOW_START_END && <th className="py-2.5 px-3 font-semibold text-right">End</th>}
                       {SHOW_WS_RATE && <th className="py-2.5 px-3 font-semibold text-right">Rate/Hr</th>}
                       {showActions && <th className="py-2.5 px-3 font-semibold text-center">Action</th>}
                     </tr>
