@@ -68,6 +68,10 @@ const resolveDimensionItemCode = async (connection, item) => {
     } else if (shapeLower.includes('square') || shapeLower.includes('sq')) {
       dimensionConditions.push('(COALESCE(width, 0) = ? OR (? = 0 AND width IS NULL))');
       dimensionParams.push(widthVal, widthVal);
+      if (thicknessVal > 0) { // Square Tube wall (Square Bar has none)
+        dimensionConditions.push('COALESCE(thickness, 0) = ?');
+        dimensionParams.push(thicknessVal);
+      }
     } else {
       if (widthVal > 0) {
         dimensionConditions.push('(COALESCE(width, 0) = ? OR (? = 0 AND width IS NULL))');
@@ -80,6 +84,10 @@ const resolveDimensionItemCode = async (connection, item) => {
       if (outerDiameterVal > 0) {
         dimensionConditions.push('(COALESCE(outer_diameter, 0) = ? OR (? = 0 AND outer_diameter IS NULL))');
         dimensionParams.push(outerDiameterVal, outerDiameterVal);
+      }
+      if (shapeLower.includes('flange') && diameterVal > 0) { // Flange inner diameter
+        dimensionConditions.push('COALESCE(diameter, 0) = ?');
+        dimensionParams.push(diameterVal);
       }
     }
 
@@ -177,13 +185,13 @@ const findToleranceStockForMr = async (connection, mrId, item, candidateCodes = 
         AND ABS(COALESCE(sb.thickness, 0) - COALESCE(sl.thickness, 0)) < 0.0001
         AND ABS(COALESCE(sb.diameter, 0) - COALESCE(sl.diameter, 0)) < 0.0001
         AND ABS(COALESCE(sb.outer_diameter, 0) - COALESCE(sl.outer_diameter, 0)) < 0.0001
-      WHERE (po.mr_id = ? OR po.id = (SELECT linked_po_id FROM material_requests WHERE id = ?))
+      WHERE (po.mr_id = ? OR poi.mr_id = ? OR po.id = (SELECT linked_po_id FROM material_requests WHERE id = ?)) -- poi.mr_id: a merged PO keeps the MR on its lines only
         AND COALESCE(qci.qc_decision, 'ACCEPT') <> 'REJECT'
         AND sb.current_balance > 0
         ${sizeConds.join(' ')}
         AND (${codes.length ? 'sb.item_code IN (?)' : '1=0'}${names.length ? ' OR LOWER(TRIM(sb.material_name)) IN (?)' : ''})
       GROUP BY sb.id
-    `, [mrId, mrId, ...sizeParams, ...(codes.length ? [codes] : []), ...(names.length ? [names] : [])]);
+    `, [mrId, mrId, mrId, ...sizeParams, ...(codes.length ? [codes] : []), ...(names.length ? [names] : [])]);
     if (rows.length === 0) return rows;
     const pct = await getQcTolerancePctForMr(connection);
     return rows.map(r => ({ ...r, tolerance_pct: pct }));
@@ -263,6 +271,10 @@ const calculateItemStockAndAvailability = async (connection, item, mrStatus = ''
     } else if (shapeLower.includes('square') || shapeLower.includes('sq')) {
       dimensionConditions.push('(COALESCE(width, 0) = ? OR (? = 0 AND width IS NULL))');
       dimensionParams.push(widthVal, widthVal);
+      if (thicknessVal > 0) { // Square Tube wall (Square Bar has none)
+        dimensionConditions.push('COALESCE(thickness, 0) = ?');
+        dimensionParams.push(thicknessVal);
+      }
     } else {
       if (widthVal > 0) {
         dimensionConditions.push('(COALESCE(width, 0) = ? OR (? = 0 AND width IS NULL))');
@@ -275,6 +287,10 @@ const calculateItemStockAndAvailability = async (connection, item, mrStatus = ''
       if (outerDiameterVal > 0) {
         dimensionConditions.push('(COALESCE(outer_diameter, 0) = ? OR (? = 0 AND outer_diameter IS NULL))');
         dimensionParams.push(outerDiameterVal, outerDiameterVal);
+      }
+      if (shapeLower.includes('flange') && diameterVal > 0) { // Flange inner diameter
+        dimensionConditions.push('COALESCE(diameter, 0) = ?');
+        dimensionParams.push(diameterVal);
       }
     }
 
@@ -384,7 +400,8 @@ const calculateItemStockAndAvailability = async (connection, item, mrStatus = ''
   const finalTotalStock = computedAvailableQty;
 
   const remainingQty = Math.max(0, Math.round((requiredQty - releasedQty) * 1000) / 1000);
-  const remainingWeight = Math.max(0, Math.round((requiredWeight - releasedWeight) * 1000) / 1000);
+  // All pieces released: a lighter accepted size is not a shortage
+  const remainingWeight = (releasedQty > 0 && remainingQty <= 0) ? 0 : Math.max(0, Math.round((requiredWeight - releasedWeight) * 1000) / 1000);
 
   const statusUpper = (mrStatus || '').toUpperCase().trim().replace(/ /g, '_');
   let targetQty = remainingQty;
@@ -474,10 +491,12 @@ const resolveDimensionItemCodeInMemory = (sbRows, item) => {
         if (parseFloat(sb.width || 0) !== widthVal) return false;
       } else if (shapeLower.includes('square') || shapeLower.includes('sq')) {
         if (parseFloat(sb.width || 0) !== widthVal) return false;
+        if (thicknessVal > 0 && parseFloat(sb.thickness || 0) !== thicknessVal) return false; // Square Tube wall (Square Bar has none)
       } else {
         if (widthVal > 0 && parseFloat(sb.width || 0) !== widthVal) return false;
         if (thicknessVal > 0 && parseFloat(sb.thickness || 0) !== thicknessVal) return false;
         if (outerDiameterVal > 0 && parseFloat(sb.outer_diameter || 0) !== outerDiameterVal) return false;
+        if (shapeLower.includes('flange') && diameterVal > 0 && parseFloat(sb.diameter || 0) !== diameterVal) return false; // Flange inner diameter
       }
       return true;
     }).sort((a, b) => parseFloat(b.current_balance || 0) - parseFloat(a.current_balance || 0));
@@ -550,10 +569,12 @@ const calculateItemStockAndAvailabilityInMemory = (sbRows, item, mrStatus = '') 
         if (parseFloat(sb.width || 0) !== widthVal) return false;
       } else if (shapeLower.includes('square') || shapeLower.includes('sq')) {
         if (parseFloat(sb.width || 0) !== widthVal) return false;
+        if (thicknessVal > 0 && parseFloat(sb.thickness || 0) !== thicknessVal) return false; // Square Tube wall (Square Bar has none)
       } else {
         if (widthVal > 0 && parseFloat(sb.width || 0) !== widthVal) return false;
         if (thicknessVal > 0 && parseFloat(sb.thickness || 0) !== thicknessVal) return false;
         if (outerDiameterVal > 0 && parseFloat(sb.outer_diameter || 0) !== outerDiameterVal) return false;
+        if (shapeLower.includes('flange') && diameterVal > 0 && parseFloat(sb.diameter || 0) !== diameterVal) return false; // Flange inner diameter
       }
       return true;
     });
@@ -633,7 +654,8 @@ const calculateItemStockAndAvailabilityInMemory = (sbRows, item, mrStatus = '') 
   const finalTotalStock = computedAvailableQty;
 
   const remainingQty = Math.max(0, Math.round((requiredQty - releasedQty) * 1000) / 1000);
-  const remainingWeight = Math.max(0, Math.round((requiredWeight - releasedWeight) * 1000) / 1000);
+  // All pieces released: a lighter accepted size is not a shortage
+  const remainingWeight = (releasedQty > 0 && remainingQty <= 0) ? 0 : Math.max(0, Math.round((requiredWeight - releasedWeight) * 1000) / 1000);
 
   const statusUpper = (mrStatus || '').toUpperCase().trim().replace(/ /g, '_');
   let targetQty = remainingQty;

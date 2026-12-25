@@ -1528,7 +1528,7 @@ const POMaterialRequest = () => {
               const stockVal = parseFloat(item.total_stock || 0);
               const stockWeight = parseFloat(item.total_weight || 0);
               return (rem === 0 || (stockVal + 0.0001) >= rem) &&
-                (remW === 0 || (stockWeight + 0.0001) >= remW);
+                (remW === 0 || item.tolerance_stock || (stockWeight + 0.0001) >= remW); // QC-accepted tolerance stock: the accepted qty decides
             });
 
             const releasedMaterialsCount = filteredItems.filter(item => parseFloat(item.allocated_quantity || 0) > 0).length;
@@ -2135,7 +2135,7 @@ const POMaterialRequest = () => {
                       const stockVal = parseFloat(item.total_stock || 0);
                       const stockWeight = parseFloat(item.total_weight || 0);
                       return (rem === 0 || (stockVal + 0.0001) >= rem) &&
-                        (remW === 0 || (stockWeight + 0.0001) >= remW);
+                        (remW === 0 || item.tolerance_stock || (stockWeight + 0.0001) >= remW); // QC-accepted tolerance stock: the accepted qty decides
                     });
 
                     const hasInsufficientStock = !allAvailable;
@@ -2180,7 +2180,7 @@ const POMaterialRequest = () => {
                             onClick={() => handleReleaseMaterial(selectedRequest?.id)}
                             className="p-2  bg-emerald-500 text-white rounded  text-xs  hover:bg-emerald-600 flex items-center gap-2 shadow-xl shadow-emerald-200/50 transition-all hover:-translate-y-0.5 active:translate-y-0"
                           >
-                            Release Material
+                            Release Stock
                             <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" /></svg>
                           </button>
                         )}

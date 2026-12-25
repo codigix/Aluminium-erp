@@ -105,6 +105,7 @@ const createWorkOrdersFromPlan = async (planId, opts = {}) => {
     // Fetch LIVE operations from BOM (via productionPlanService)
     const productionPlanService = require('./productionPlanService');
     const livePlanData = await productionPlanService.getProductionPlanById(planId);
+    if (!livePlanData?.material_issued) throw new Error('No material has been issued for this plan yet. Issue material before creating a Work Order.');
     const planOps = (livePlanData && livePlanData.operations && livePlanData.operations.length > 0)
       ? livePlanData.operations
       : (await connection.query('SELECT * FROM production_plan_operations WHERE plan_id = ? ORDER BY step_no ASC', [planId]))[0];

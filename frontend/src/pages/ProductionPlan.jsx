@@ -1523,6 +1523,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
           remarks: data.remarks || '',
           namingSeries: data.naming_series || 'PP',
           operationalStatus: data.status,
+          materialIssued: !!data.material_issued,
           targetQuantity: data.saved_target_qty ?? data.target_qty,
           items: itemsWithBom,
           subAssemblies: data.subAssemblies,
@@ -1635,6 +1636,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
           remarks: data.remarks || '',
           namingSeries: data.naming_series || 'PP',
           operationalStatus: data.status,
+          materialIssued: !!data.material_issued,
           targetQuantity: data.saved_target_qty ?? data.target_qty,
           items: itemsWithBom,
           subAssemblies: data.subAssemblies,
@@ -3341,7 +3343,9 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
           <div className="flex items-center gap-3">
             <button
               onClick={() => handleCreateWorkOrders(newPlan.id)}
-              className="flex items-center gap-2 p-2 bg-emerald-50 text-emerald-600 rounded hover:bg-emerald-100 text-xs  transition-all border border-emerald-200/50 shadow-sm"
+              disabled={!newPlan.materialIssued}
+              title={newPlan.materialIssued ? undefined : 'No material has been issued for this plan yet'}
+              className="flex items-center gap-2 p-2 bg-emerald-50 text-emerald-600 rounded hover:bg-emerald-100 text-xs  transition-all border border-emerald-200/50 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Plus className="w-4 h-4" />
               Generate Work Orders
@@ -6610,8 +6614,9 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                     const planned = planPlannedTotal();
                     handleCreateWorkOrders(selectedPlanConfig.id, planned > 0 && planned < planTargetQty() ? planned : null);
                   }}
-                  disabled={initiatingProduction}
-                  className="flex items-center gap-2 p-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 transition-all text-xs  shadow-sm shadow-indigo-100 disabled:opacity-50"
+                  disabled={initiatingProduction || !selectedPlanConfig?.material_issued}
+                  title={selectedPlanConfig?.material_issued ? undefined : 'No material has been issued for this plan yet'}
+                  className="flex items-center gap-2 p-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 transition-all text-xs  shadow-sm shadow-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {initiatingProduction ? (
                     <>
@@ -6621,7 +6626,7 @@ const ProductionPlan = ({ salesOrderId: propSalesOrderId }) => {
                   ) : (
                     <>
                       <Settings className="w-4 h-4" />
-                      Work Order{selectedPlanConfig?.wo_count > 0 ? ` (${planPendingWoQty()} qty)` : ''}
+                      Create Work Order{selectedPlanConfig?.wo_count > 0 ? ` (${planPendingWoQty()} qty)` : ''}
                     </>
                   )}
                 </button>

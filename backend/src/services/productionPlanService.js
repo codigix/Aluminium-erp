@@ -353,7 +353,13 @@ const getProductionPlanById = async (id) => {
             COALESCE(ppi_first.item_code) as item_code,
             COALESCE(ppi_first.description) as item_description,
             (SELECT status FROM material_requests WHERE plan_id = pp.id ORDER BY id DESC LIMIT 1) as mr_status,
-            (SELECT id FROM material_requests WHERE plan_id = pp.id ORDER BY id DESC LIMIT 1) as mr_id
+            (SELECT id FROM material_requests WHERE plan_id = pp.id ORDER BY id DESC LIMIT 1) as mr_id,
+            -- released on any request of the plan, or issued against one of its work orders (mr_status is only the latest request)
+            (EXISTS (SELECT 1 FROM material_requests mr JOIN material_request_items mri ON mri.mr_id = mr.id
+                     WHERE mr.plan_id = pp.id AND (mri.allocated_quantity > 0 OR mr.status IN ('FULFILLED', 'COMPLETED')))
+             OR EXISTS (SELECT 1 FROM work_orders wo JOIN material_issues mi ON mi.work_order_id = wo.id
+                        JOIN material_issue_items mii ON mii.issue_id = mi.id
+                        WHERE wo.plan_id = pp.id AND mii.quantity > 0)) as material_issued
      FROM production_plans pp
      LEFT JOIN users u ON pp.created_by = u.id
      LEFT JOIN (

@@ -257,14 +257,7 @@ const getQuotations = async (filters = {}) => {
   let query = `
     SELECT q.*, v.vendor_name, so.so_number,
            COALESCE((SELECT am_a.admin_name FROM admin_master am_a WHERE am_a.id = q.approved_admin_id), (SELECT u_appr.username FROM users u_appr WHERE u_appr.id = q.approved_by)) AS approved_by_name,
-           COALESCE(
-             (SELECT po_l.po_number FROM purchase_orders po_l WHERE po_l.quotation_id = q.id ORDER BY po_l.id DESC LIMIT 1),
-             NULLIF(mr.linked_po_number, '')
-           ) AS linked_po_number,
-           COALESCE(
-             (SELECT po_l.id FROM purchase_orders po_l WHERE po_l.quotation_id = q.id ORDER BY po_l.id DESC LIMIT 1),
-             mr.linked_po_id
-           ) AS linked_po_id,
+           lpo.po_number AS linked_po_number, lpo.id AS linked_po_id,
            COALESCE(
              (
                SELECT COALESCE(soi.drawing_no, oi.drawing_no, ppi_dr.item_code)
@@ -348,6 +341,12 @@ const getQuotations = async (filters = {}) => {
       SELECT plan_id, description FROM production_plan_items
       WHERE id IN (SELECT MIN(id) FROM production_plan_items GROUP BY plan_id)
     ) ppi ON pp.id = ppi.plan_id
+    -- Own PO of this quotation or of another version of it (same rule as createPurchaseOrder); PO of the MR only if raised without a quotation
+    LEFT JOIN purchase_orders lpo ON lpo.id = COALESCE(
+      (SELECT MAX(po_l.id) FROM purchase_orders po_l WHERE po_l.quotation_id = q.id),
+      (SELECT MAX(po_v.id) FROM quotations q_v JOIN purchase_orders po_v ON po_v.quotation_id = q_v.id WHERE q_v.base_quote_number = q.base_quote_number),
+      (SELECT po_m.id FROM purchase_orders po_m WHERE po_m.id = mr.linked_po_id AND po_m.quotation_id IS NULL)
+    )
     WHERE 1=1
   `;
   const params = [];
