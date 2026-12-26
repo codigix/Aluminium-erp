@@ -612,8 +612,14 @@ const ProductionScheduling = () => {
   };
 
   useEffect(() => {
-    load();
-    api('/work-orders').then(setWorkOrders).catch(() => {});
+    const refresh = () => {
+      if (document.hidden) return;
+      load();
+      api('/work-orders').then(setWorkOrders).catch(() => {});
+    };
+    refresh();
+    document.addEventListener('visibilitychange', refresh); // back on this tab: show job card changes at once
+    return () => document.removeEventListener('visibilitychange', refresh);
   }, [load]);
 
   const run = async (fn, okText) => {
@@ -984,7 +990,7 @@ const ProductionScheduling = () => {
         over: Number(r.over) || 0,
         qty: r.qty !== '' ? Number(r.qty) || 0 : qtyN,
         machineId: r.machineId ? Number(r.machineId) : jobMachineId || 0,
-        // Start of this setup (Setup 2, 3 ...): from the production plan or typed; empty = right after the previous one
+        // Start of this setup (Setup 2, 3 ...): typed; empty = right after the previous one
         startAt: i > 0 ? r.startAt || '' : '',
         planEnd: r.endAt || ''
       })),
@@ -1088,8 +1094,8 @@ const ProductionScheduling = () => {
     const s = setups.find((x) => x.name === name);
     // default quantity = what is still left to plan for this operation on the work order
     const balance = s && selWo ? Math.max(selWo.qty - (s.plannedQty || 0), 0) : 0;
-    // Start time comes from the production plan (Configure Work Order) when it was saved there; otherwise automatic
-    setJob({ ...job, setup: name, machineId: '', operatorId: '', qty: balance > 0 ? balance : selWo ? selWo.qty : job.qty, startAt: s?.startAt || '' });
+    // Start is automatic (today, as soon as the machine is free); the production plan's date is only filled by "Use plan start"
+    setJob({ ...job, setup: name, machineId: '', operatorId: '', qty: balance > 0 ? balance : selWo ? selWo.qty : job.qty, startAt: '' });
     // Setups saved on the production plan ("VMC", "VMC · Setup 2", ...) fill Setup 1, Setup 2 ... automatically
     // (only when the plain operation is picked; a single "… · Setup N" picked directly stays one row, as before)
     const re = /\s*·\s*Setup\s+(\d+)\s*$/i;
@@ -1101,8 +1107,7 @@ const ProductionScheduling = () => {
       : [];
     // Setup 1 (the operation itself) is left out when it is already fully planned and only later setups remain
     const baseDone = !!s && siblings.length > 0 && !!selWo && (s.plannedQty || 0) >= selWo.qty;
-    const sibRows = siblings.map(({ x, no }) => ({ cycle: x.cycleMin, setup: x.setupMin, qty: '', machineId: '', no, startAt: x.startAt || '', endAt: x.endAt || '' }));
-    if (baseDone && sibRows.length) setJob((prev) => ({ ...prev, startAt: sibRows[0].startAt || '' })); // first remaining setup's start
+    const sibRows = siblings.map(({ x, no }) => ({ cycle: x.cycleMin, setup: x.setupMin, qty: '', machineId: '', no, endAt: x.endAt || '' }));
     setSetupRows(
       s && !s.outsource
         ? [
@@ -1140,11 +1145,11 @@ const ProductionScheduling = () => {
     const p = s && planStatusList(s).find((x) => String(x.lot) === m[2]);
     if (p) applyPlan(s, p);
   };
-  // Load one plan: its qty, its start and its own setups (net / setup time) into the job
+  // Load one plan: its qty and its own setups (net / setup time) into the job
   const applyPlan = (s, p) => {
     if (!p) return;
     setPlanLot(p.lot);
-    setJob((prev) => ({ ...prev, setup: s.name, machineId: '', operatorId: '', qty: p.q, startAt: p.startAt || '' }));
+    setJob((prev) => ({ ...prev, setup: s.name, machineId: '', operatorId: '', qty: p.q, startAt: '' }));
     setSetupRows(p.setups.map((x) => ({ cycle: x.cycleMin, setup: x.setupMin, qty: '', machineId: '', endAt: x.endAt || '' })));
   };
   // Setup / operation list: one entry per operation — its "… · Setup 2, 3 ..." are planned together with it
@@ -1175,6 +1180,14 @@ const ProductionScheduling = () => {
         setSetupsError(e.message); say('error', e.message);
       }
     }
+  };
+  const clearPlanForm = () => {
+    setJob({ woId: '', setup: '', qty: 1, machineId: '', operatorId: '', vendor: '', dueDate: '' });
+    setAsmId('');
+    setSetupRows([]);
+    setSetups([]);
+    setPlanLot(null);
+    setSetupsError('');
   };
   const planJob = () => {
     if (!isOutsource && planBlocked) {
@@ -1235,11 +1248,7 @@ const ProductionScheduling = () => {
           });
         }
       }
-      setJob({ woId: '', setup: '', qty: 1, machineId: '', operatorId: '', vendor: '', dueDate: '' });
-      setAsmId('');
-      setSetupRows([]);
-      setSetups([]);
-      setPlanLot(null);
+      clearPlanForm();
       setPlanOpen(false);
       setPresetMachineId(null);
       setUrgentCtx(null);
@@ -1359,6 +1368,7 @@ const ProductionScheduling = () => {
       label: `${r.part} ${r.operation}`
     });
     closeJob();
+    clearPlanForm();
     setPresetMachineId(r.machineId);
     setPlanOpen(true);
   };
@@ -1374,11 +1384,8 @@ const ProductionScheduling = () => {
   };
   const openPlan = (machineId = null) => {
     setUrgentCtx(null);
-    setPresetMachineId(null);
-    if (machineId) {
-      pickRowMachine(machineId);
-      setSetupRows((prev) => prev.map((r) => ({ ...r, machineId: '' }))); // left over from a pop-up closed earlier
-    }
+    clearPlanForm(); // always opens blank, also after a pop-up closed without saving
+    setPresetMachineId(machineId);
     setPlanOpen(true);
   };
   const closePlan = () => {
@@ -2275,7 +2282,7 @@ const ProductionScheduling = () => {
                           />
                         </td>
                         <td className="px-1 py-2">
-                          {/* Start of this setup — fetched from the production plan; Setup 1 = the Start time in 6. End = start + final time */}
+                          {/* Start of this setup — automatic until typed. End = start + final time */}
                           <div className="rounded-md border border-blue-300 bg-blue-50 px-1 py-1 [&>span]:flex-nowrap [&>span]:gap-0.5 [&_select]:h-7 [&_select]:text-[11px] [&_input]:h-7 [&_input]:text-[11px] [&_input]:px-1 [&_input[type=date]]:w-[108px]">
                             <DateTime12 live typeHour
                               value={(i === 0 ? job.startAt : r.startAt) || (jobPreviews[i] ? toInputDt(jobPreviews[i].start) : '')}

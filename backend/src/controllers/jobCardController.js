@@ -39,7 +39,7 @@ const updateJobCard = async (req, res) => {
 
 const deleteJobCard = async (req, res) => {
   try {
-    await jobCardService.deleteJobCard(req.params.id);
+    await jobCardService.deleteJobCard(req.params.id, req.user && req.user.id);
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });

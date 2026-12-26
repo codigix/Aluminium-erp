@@ -225,13 +225,35 @@ const addShiftLog = async (jobId, data = {}, userId = null) => {
   return { ok: true };
 };
 
+// History: a copy of the job and its shift entries is kept in production_audit_log before recorded work is removed
+const archiveJobs = async (db, ids, action, userId = null, reason = null) => {
+  if (!ids.length) return;
+  const [jobs] = await db.query('SELECT * FROM prod_schedule_jobs WHERE id IN (?)', [ids]);
+  if (!jobs.length) return;
+  const [logs] = await db.query('SELECT * FROM prod_job_shift_logs WHERE job_id IN (?)', [ids]);
+  await db.query('INSERT INTO production_audit_log (entity_type, entity_id, action, old_value, reason, user_id) VALUES ?', [
+    jobs.map((j) => ['prod_schedule_job', j.id, action, JSON.stringify({ job: j, shiftLogs: logs.filter((l) => l.job_id === j.id) }), reason, userId])
+  ]);
+};
+
+// Deletes scheduled jobs with their shift records (history kept). db: the pool, or a connection inside a transaction
+const removeJobs = async (db, ids, action, userId, reason) => {
+  if (!ids.length) return 0;
+  await archiveJobs(db, ids, action, userId, reason);
+  await db.query('DELETE FROM prod_job_shift_logs WHERE job_id IN (?)', [ids]);
+  await db.query('DELETE FROM prod_job_shift_operators WHERE job_id IN (?)', [ids]);
+  const [result] = await db.query('DELETE FROM prod_schedule_jobs WHERE id IN (?)', [ids]);
+  return result.affectedRows;
+};
+
 // Remove a wrongly entered shift entry: the minutes it added come off the job; the saved plan (baseline) is never touched.
-const deleteShiftLog = async (jobId, logId) => {
+const deleteShiftLog = async (jobId, logId, userId) => {
   const [[log]] = await pool.query('SELECT id, minutes_worked FROM prod_job_shift_logs WHERE id = ? AND job_id = ?', [logId, jobId]);
   if (!log) throw fail('Shift entry not found', 404);
   const [[job]] = await pool.query('SELECT status FROM prod_schedule_jobs WHERE id = ?', [jobId]);
   if (!job) throw fail('Job not found', 404);
   if (job.status === 'DONE') throw fail('This job is already done. Set it back to Running before removing a shift entry');
+  await archiveJobs(pool, [jobId], 'SHIFT_ENTRY_DELETED', userId, `Shift entry ${logId}`);
   await pool.query('DELETE FROM prod_job_shift_logs WHERE id = ?', [logId]);
   const [[left]] = await pool.query('SELECT COUNT(*) AS n, MIN(start_at) AS first_start FROM prod_job_shift_logs WHERE job_id = ?', [jobId]);
   await pool.query(
@@ -265,9 +287,10 @@ const setJobShiftOperator = async (jobId, data = {}) => {
 
 // Clears everything recorded as actual (status, worked time, actual times / operator, shift entries).
 // The job itself and its saved plan (baseline start / end) stay.
-const clearActual = async (jobId) => {
+const clearActual = async (jobId, userId) => {
   const [[job]] = await pool.query('SELECT id FROM prod_schedule_jobs WHERE id = ?', [jobId]);
   if (!job) throw fail('Job not found', 404);
+  await archiveJobs(pool, [jobId], 'ACTUAL_CLEARED', userId);
   await pool.query('DELETE FROM prod_job_shift_logs WHERE job_id = ?', [jobId]);
   await pool.query(
     `UPDATE prod_schedule_jobs
@@ -739,8 +762,8 @@ const createJob = async (data, userId) => {
   return { id: result.insertId };
 };
 
-const updateJob = async (id, data) => {
-  const [rows] = await pool.query('SELECT id, workstation_id FROM prod_schedule_jobs WHERE id = ?', [id]);
+const updateJob = async (id, data, userId) => {
+  const [rows] = await pool.query('SELECT id, workstation_id, status FROM prod_schedule_jobs WHERE id = ?', [id]);
   if (!rows.length) throw fail('Job not found', 404);
 
   const sets = [];
@@ -834,6 +857,7 @@ const updateJob = async (id, data) => {
   }
 
   if (!sets.length) return { id };
+  if (rows[0].status === 'DONE' && 'status' in data && data.status !== 'DONE') await archiveJobs(pool, [id], 'REOPENED', userId);
   await pool.query(`UPDATE prod_schedule_jobs SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
   return { id };
 };
@@ -867,14 +891,14 @@ const moveJob = async (id, direction) => {
   }
 };
 
-const deleteJob = async (id) => {
-  await pool.query('DELETE FROM prod_schedule_jobs WHERE id = ?', [id]);
+const deleteJob = async (id, userId) => {
+  await removeJobs(pool, [id], 'DELETED', userId);
   return { success: true };
 };
 
 // Clears the machine queue: removes ALL in-house jobs (finished ones too) of one machine or of every machine,
 // with their shift records, so the day plan starts empty again
-const resetQueue = async (machineId) => {
+const resetQueue = async (machineId, userId) => {
   const params = [];
   let where = "execution_type = 'IN_HOUSE'";
   if (machineId) {
@@ -883,17 +907,7 @@ const resetQueue = async (machineId) => {
   }
   const [jobs] = await pool.query(`SELECT id FROM prod_schedule_jobs WHERE ${where}`, params);
   const ids = jobs.map((j) => j.id);
-  if (!ids.length) return { deleted: 0 };
-  // shift records of those jobs (tables may be missing on an old database)
-  for (const table of ['prod_job_shift_logs', 'prod_job_shift_operators']) {
-    try {
-      await pool.query(`DELETE FROM ${table} WHERE job_id IN (?)`, [ids]);
-    } catch (e) {
-      if (e.code !== 'ER_NO_SUCH_TABLE') throw e;
-    }
-  }
-  const [result] = await pool.query('DELETE FROM prod_schedule_jobs WHERE id IN (?)', [ids]);
-  return { deleted: result.affectedRows };
+  return { deleted: await removeJobs(pool, ids, 'QUEUE_RESET', userId) };
 };
 /* ------------------------------------------------------------------ */
 /* Downtime                                                            */
@@ -965,6 +979,7 @@ module.exports = {
   updateJob,
   moveJob,
   deleteJob,
+  removeJobs,
   resetQueue,
   createDowntime,
   deleteDowntime,

@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const pool = require('../config/db');
+const { removeJobs } = require('./productionSchedulingService');
 const generateJobCardQcPdf = require('../utils/generateJobCardQcPdf');
 
 const checkProductionPlanFulfilled = async (connectionOrPool, { jobCardId, workOrderId }) => {
@@ -2253,7 +2254,7 @@ const updateJobCard = async (id, data) => {
   );
 };
 
-const deleteJobCard = async (id) => {
+const deleteJobCard = async (id, userId) => {
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -2279,6 +2280,9 @@ const deleteJobCard = async (id) => {
     await connection.execute('DELETE FROM job_card_time_logs WHERE job_card_id = ?', [id]);
     await connection.execute('DELETE FROM job_card_quality_logs WHERE job_card_id = ?', [id]);
     await connection.execute('DELETE FROM job_card_downtime_logs WHERE job_card_id = ?', [id]);
+
+    // Its jobs on the Production Scheduling board go too (a copy stays in production_audit_log)
+    await removeJobs(connection, await scheduledJobIdsOf(connection, id), 'DELETED_WITH_JOB_CARD', userId, `Job card ${id} deleted`);
 
     // Delete the job card
     await connection.execute('DELETE FROM job_cards WHERE id = ?', [id]);
@@ -2708,6 +2712,35 @@ const SYNC_JC_SQL = `SELECT jc.id, jc.work_order_id, jc.planned_qty, jc.produced
      JOIN work_orders wo ON wo.id = jc.work_order_id
      LEFT JOIN operations o ON o.id = jc.operation_id`;
 
+// Setup number (0 = none) and operation name without it: "VMC · Setup 2" -> { setupNo: 2, baseOp: 'vmc' }
+const splitSetup = (name) => {
+  const m = String(name || '').match(SETUP_SUFFIX_RE);
+  return { setupNo: m ? Number(m[1]) : 0, baseOp: normOp(String(name || '').replace(SETUP_SUFFIX_RE, '')) };
+};
+// Scheduled jobs (with setupNo / baseOp) that belong to ONE job card. A "· Setup N" card has only its own setup;
+// the plain card has Setup 1 and any setup without a card of its own. So a deleted setup never looks done
+// because the other setups of the operation are done.
+const jobsOfCard = (jc, jobs, setupCards) => {
+  const own = splitSetup(jc.jc_op);
+  const bases = [own.baseOp, splitSetup(jc.master_op).baseOp].filter(Boolean);
+  const hasCard = new Set(
+    setupCards.filter((c) => c.work_order_id === jc.work_order_id).map((c) => splitSetup(c.operation_name)).filter((c) => bases.includes(c.baseOp)).map((c) => c.setupNo)
+  );
+  return jobs.filter((j) => bases.includes(j.baseOp) && (own.setupNo > 1 ? j.setupNo === own.setupNo : j.setupNo <= 1 || !hasCard.has(j.setupNo)));
+};
+const SETUP_CARDS_SQL = "SELECT work_order_id, operation_name FROM job_cards WHERE operation_name LIKE '%setup%'";
+
+// Ids of the scheduled jobs to remove with a job card (none while another card of the work order has the same operation)
+const scheduledJobIdsOf = async (db, id) => {
+  const [[jc]] = await db.query(`${SYNC_JC_SQL} WHERE jc.id = ?`, [id]);
+  if (!jc) return [];
+  const [cards] = await db.query('SELECT id, operation_name FROM job_cards WHERE work_order_id = ?', [jc.work_order_id]);
+  if (cards.some((c) => c.id !== jc.id && normOp(c.operation_name) === normOp(jc.jc_op))) return [];
+  const [jobs] = await db.query('SELECT id, operation_name FROM prod_schedule_jobs WHERE work_order_id = ?', [jc.work_order_id]);
+  const [setupCards] = await db.query(`${SETUP_CARDS_SQL} AND work_order_id = ?`, [jc.work_order_id]);
+  return jobsOfCard(jc, jobs.map((j) => ({ ...j, ...splitSetup(j.operation_name) })), setupCards).map((j) => j.id);
+};
+
 // Everything the scheduling tables hold, read ONCE (a handful of queries, however many job cards are asked for)
 const loadSyncCtx = async () => {
   const [allJobs] = await pool.query(
@@ -2754,19 +2787,19 @@ const loadSyncCtx = async () => {
     );
     users.forEach((u) => { opName[u.id] = u.name; });
   }
-  return { allJobs, logs, shiftRows, shiftOps, jobShiftOps, opName };
+  const [setupCards] = await pool.query(SETUP_CARDS_SQL);
+  return { allJobs, logs, shiftRows, shiftOps, jobShiftOps, opName, setupCards };
 };
 
 const buildSync = (jc, ctx) => {
   const { allJobs, logs: allLogs, shiftRows, shiftOps: allShiftOps, jobShiftOps: allJobShiftOps, opName } = ctx;
-  const opNames = [...new Set([normOp(jc.jc_op), normOp(jc.master_op)].filter(Boolean))];
-  const jobs = allJobs
-    .filter((j) => j.work_order_id === jc.work_order_id || (j.work_order_id === null && j.item_code === jc.item_code))
-    .map((j) => {
-      const m = String(j.operation_name || '').match(SETUP_SUFFIX_RE);
-      return { ...j, setupNo: m ? Number(m[1]) : 0, baseOp: normOp(String(j.operation_name || '').replace(SETUP_SUFFIX_RE, '')) };
-    })
-    .filter((j) => opNames.includes(j.baseOp) || opNames.includes(normOp(j.operation_name)));
+  const jobs = jobsOfCard(
+    jc,
+    allJobs
+      .filter((j) => j.work_order_id === jc.work_order_id || (j.work_order_id === null && j.item_code === jc.item_code))
+      .map((j) => ({ ...j, ...splitSetup(j.operation_name) })),
+    ctx.setupCards
+  );
 
   const plannedQtyCard = Number(jc.planned_qty) || 0;
   const base = {
@@ -2887,9 +2920,16 @@ const buildSync = (jc, ctx) => {
   });
   history.sort((a, b) => String(a.startAt).localeCompare(String(b.startAt)));
 
-  // Status of the operation: Done when every setup is done; Running while anything is running or partly done; Hold; else Pending
+  // Setups of one operation work on the same pieces: the operation has produced what its slowest setup has produced.
+  // Several jobs of the same setup (Plan 1, Plan 2 …) make different pieces, so those are added up.
+  const plannedQty = plannedQtyCard || Math.max(...setups.map((s) => s.qty));
+  const madeBySetup = {};
+  setups.forEach((s) => { const k = s.setupNo || 1; madeBySetup[k] = (madeBySetup[k] || 0) + s.producedQty; });
+  const producedQty = Math.min(...Object.values(madeBySetup));
+
+  // Status of the operation: Done when every setup is done and the whole quantity is made; Running while anything is running or partly done; Hold; else Pending
   const sts = setups.map((s) => s.status);
-  const status = sts.every((s) => s === 'DONE')
+  const status = sts.every((s) => s === 'DONE') && producedQty >= plannedQty - 0.001
     ? 'DONE'
     : sts.includes('RUNNING')
       ? 'RUNNING'
@@ -2899,9 +2939,6 @@ const buildSync = (jc, ctx) => {
           ? 'RUNNING'
           : 'PENDING';
 
-  // Setups of one operation work on the same pieces: the operation has produced what its slowest setup has produced
-  const plannedQty = plannedQtyCard || Math.max(...setups.map((s) => s.qty));
-  const producedQty = Math.min(...setups.map((s) => s.producedQty));
   const plannedMin = setups.reduce((s, x) => s + x.plannedMin, 0);
   const actualMin = setups.reduce((s, x) => s + x.actualMin, 0);
   return {

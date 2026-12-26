@@ -1446,8 +1446,10 @@ const JobCard = () => {
       } catch { /* next tick tries again */ }
     };
     loadSync();
-    const timer = setInterval(() => { loadSync(); reloadCards(); }, 30000);
-    return () => { alive = false; clearInterval(timer); };
+    const refresh = () => { loadSync(); reloadCards(); };
+    const timer = setInterval(refresh, 30000);
+    document.addEventListener('visibilitychange', refresh); // back on this tab: show changes made on other pages at once
+    return () => { alive = false; clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
   }, []);
 
   const workOrderOperations = useMemo(() => {
@@ -5862,7 +5864,7 @@ const JobCard = () => {
     try {
       const result = await Swal.fire({
         title: 'Are you sure?',
-        text: "You won't be able to revert this!",
+        text: "You won't be able to revert this! Its job in Production Scheduling is removed too.",
         icon: 'warning',
         showCancelButton: true,
         confirmButtonColor: '#3085d6',
